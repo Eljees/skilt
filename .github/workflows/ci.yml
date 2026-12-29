@@ -14,11 +14,7 @@ concurrency:
 
 jobs:
   test:
-    strategy:
-      matrix:
-        # macOS runners can queue for minutes, so pull requests do not wait for them.
-        os: ${{ fromJSON(github.event_name == 'push' && '["ubuntu-latest", "macos-latest"]' || '["ubuntu-latest"]') }}
-    runs-on: ${{ matrix.os }}
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-go@v7

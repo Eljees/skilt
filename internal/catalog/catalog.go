@@ -27,7 +27,7 @@ const (
 
 var (
 	namePattern   = regexp.MustCompile(`^[a-z0-9]+(-[a-z0-9]+)*$`)
-	repoPattern   = regexp.MustCompile(`^[A-Za-z0-9_][A-Za-z0-9_.-]*/[A-Za-z0-9_][A-Za-z0-9_.-]*$`)
+	repoPattern   = regexp.MustCompile(`^https://github\.com/[A-Za-z0-9_][A-Za-z0-9_.-]*/[A-Za-z0-9_][A-Za-z0-9_.-]*$`)
 	refPattern    = regexp.MustCompile(`^[A-Za-z0-9_][A-Za-z0-9_./@+-]*$`)
 	oidPattern    = regexp.MustCompile(`^[0-9a-f]{40}$`)
 	digestPattern = regexp.MustCompile(`^sha256:[0-9a-f]{64}$`)
@@ -35,7 +35,7 @@ var (
 
 // Source says where a skill comes from.
 type Source struct {
-	Repository string
+	Repository string // URL, as in the catalog.
 	Path       string
 	Ref        string // Of the repository.
 }
@@ -46,7 +46,7 @@ type repository struct {
 	Skills map[string]string `json:"skills"` // Installed name to upstream path.
 }
 
-// Lock is the lockfile. It maps each repository to the one commit that all of
+// Lock is the lockfile. It maps each repository's URL to the one commit that all of
 // its skills come from.
 type Lock map[string]LockedRepository
 
@@ -137,10 +137,6 @@ func loadLock(name string) (Lock, error) {
 	if errors.Is(err, fs.ErrNotExist) {
 		return Lock{}, nil
 	}
-	// The lockfile is generated, so an unknown member comes from another version.
-	if errors.Is(err, jsonv2.ErrUnknownName) {
-		return nil, fmt.Errorf("%s: the file format changed; see %s", name, readme)
-	}
 	if err != nil {
 		return nil, err
 	}
@@ -157,22 +153,22 @@ func loadLock(name string) (Lock, error) {
 	return lock, nil
 }
 
-// readRepositories reads a file that maps repositories to T.
+// readRepositories reads a file that maps repository URLs to T.
 func readRepositories[T any](name string) (map[string]T, error) {
-	var keys map[string]json.RawMessage
-	if err := ReadJSON(name, &keys); err != nil {
-		return nil, err
-	}
-	// Earlier formats had a version and listed the skills at the top level.
-	if _, ok := keys["schemaVersion"]; ok {
-		return nil, fmt.Errorf("%s: the file format changed; see %s", name, readme)
-	}
-	if keys == nil {
-		return nil, fmt.Errorf("%s: want a JSON object", name)
-	}
 	var repos map[string]T
 	if err := ReadJSON(name, &repos); err != nil {
 		return nil, err
+	}
+	if repos == nil {
+		return nil, fmt.Errorf("%s: want a JSON object", name)
+	}
+	// Checked in the lockfile too: an entry under another spelling would look like
+	// a repository that left the catalog, and sync would move its commit.
+	for _, repo := range slices.Sorted(maps.Keys(repos)) {
+		// GitHub serves a repository with and without ".git". Allow one spelling.
+		if !repoPattern.MatchString(repo) || strings.HasSuffix(repo, ".git") {
+			return nil, fmt.Errorf("%s: invalid repository %q (want https://github.com/OWNER/REPO)", name, repo)
+		}
 	}
 	return repos, nil
 }
@@ -196,7 +192,7 @@ func loadPatches(root string, skills map[string]Source) (map[string][]byte, erro
 		file := filepath.Join(root, e.Name())
 		name, ok := strings.CutSuffix(e.Name(), patchExt)
 		if !ok {
-			return nil, fmt.Errorf("%s: want one patch file per skill, named like NAME%s; see %s", file, patchExt, readme)
+			return nil, fmt.Errorf("%s: want one patch file per skill, named like NAME%s", file, patchExt)
 		}
 		if _, ok := skills[name]; !ok {
 			return nil, fmt.Errorf("%s: no skill named %q in the catalog", file, name)
@@ -263,9 +259,6 @@ func (c *Catalog) SaveLock(lock Lock) error {
 func ValidName(name string) bool { return len(name) <= 64 && namePattern.MatchString(name) }
 
 func (s Source) validate() error {
-	if !repoPattern.MatchString(s.Repository) {
-		return fmt.Errorf("invalid repository %q (want owner/repo)", s.Repository)
-	}
 	if !fs.ValidPath(s.Path) || path.Clean(s.Path) != s.Path || strings.ContainsFunc(s.Path, func(r rune) bool { return r < ' ' || r == 0x7f }) {
 		return fmt.Errorf("invalid path %q", s.Path)
 	}

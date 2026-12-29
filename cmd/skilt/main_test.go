@@ -100,9 +100,9 @@ func (e *env) release(body, tag string) string {
 // review is the member of a repository's skills for the one upstream starts with.
 const review = `"review": "skills/review"`
 
-// acme lists skills, as "name": "path" members, under acme/skills.
+// acme lists skills, as "name": "path" members, under https://github.com/acme/skills.
 func acme(ref, skills string) string {
-	return fmt.Sprintf(`"acme/skills": {"ref": %q, "skills": {%s}}`, ref, skills)
+	return fmt.Sprintf(`"https://github.com/acme/skills": {"ref": %q, "skills": {%s}}`, ref, skills)
 }
 
 // setCatalog writes a catalog with the given repositories.
@@ -190,7 +190,7 @@ func TestSyncLocksDefaultBranch(t *testing.T) {
 	contains(t, e.ok("", "status"), "not locked")
 	e.ok("y\n", "sync")
 	contains(t, e.read(e.skill()), "unreleased")
-	repo := e.locked()["acme/skills"]
+	repo := e.locked()["https://github.com/acme/skills"]
 	if repo.Ref != "" || repo.ResolvedRef != "HEAD" || repo.Commit != want || repo.Skills["review"].Path != "skills/review" {
 		t.Fatalf("got lock %+v", repo)
 	}
@@ -220,7 +220,7 @@ func TestSyncLocksRef(t *testing.T) {
 		e.setCatalog(acme(tc.ref, review))
 		e.ok("", "sync", "--force")
 		contains(t, e.read(e.skill()), tc.body)
-		repo := e.locked()["acme/skills"]
+		repo := e.locked()["https://github.com/acme/skills"]
 		if repo.Ref != tc.ref || repo.ResolvedRef != tc.resolved || repo.Commit != tc.commit {
 			t.Fatalf("ref %s: got lock %+v", tc.ref, repo)
 		}
@@ -236,7 +236,7 @@ func TestSyncAddsSkillsAtTheLockedCommit(t *testing.T) {
 
 	lock := e.read(e.lock())
 	e.setCatalog(acme("", review+`, "other": "skills/other"`))
-	e.fails(`other: acme/skills has no "skills/other" at `+first+"; to move to the latest commit, run skilt upgrade acme/skills", "", "sync")
+	e.fails(`other: https://github.com/acme/skills has no "skills/other" at `+first+"; to move to the latest commit, run skilt upgrade https://github.com/acme/skills", "", "sync")
 	if e.read(e.lock()) != lock {
 		t.Fatal("the lock changed")
 	}
@@ -244,18 +244,18 @@ func TestSyncAddsSkillsAtTheLockedCommit(t *testing.T) {
 	e.setCatalog(acme("", review+`, "again": "skills/review"`))
 	e.ok("y\n", "sync")
 	contains(t, e.read(e.installed("again")), "one")
-	if got := e.locked()["acme/skills"]; got.Commit != first || len(got.Skills) != 2 {
+	if got := e.locked()["https://github.com/acme/skills"]; got.Commit != first || len(got.Skills) != 2 {
 		t.Fatalf("got lock %+v", got)
 	}
 
 	// Only a full sync drops a skill that left the catalog from the lockfile.
 	e.setCatalog(acme("", review))
 	e.ok("", "sync", "review")
-	if got := e.locked()["acme/skills"].Skills; len(got) != 2 {
+	if got := e.locked()["https://github.com/acme/skills"].Skills; len(got) != 2 {
 		t.Fatalf("got skills %+v", got)
 	}
 	e.ok("y\n", "sync")
-	if got := e.locked()["acme/skills"].Skills; len(got) != 1 {
+	if got := e.locked()["https://github.com/acme/skills"].Skills; len(got) != 1 {
 		t.Fatalf("got skills %+v", got)
 	}
 }
@@ -268,7 +268,7 @@ func TestSyncSuggestsNoUpgradeForACommitPin(t *testing.T) {
 
 	e.setCatalog(acme(first, review+`, "other": "skills/other"`))
 	_, err := e.run("", "sync")
-	want := `other: acme/skills has no "skills/other" at ` + first
+	want := `other: https://github.com/acme/skills has no "skills/other" at ` + first
 	if err == nil || err.Error() != want {
 		t.Fatalf("got %v, want %q", err, want)
 	}
@@ -278,7 +278,7 @@ func TestSyncRelocksWholeRepository(t *testing.T) {
 	e := newEnv(t)
 	first := e.git("rev-parse", "HEAD")
 	e.git("clone", "-q", "--bare", ".", "../other.git")
-	other := `, "acme/other": {"skills": {"third": "skills/review"}}`
+	other := `, "https://github.com/acme/other": {"skills": {"third": "skills/review"}}`
 	both := review + `, "again": "skills/review"`
 	e.setCatalog(acme("", both) + other)
 	// A repository locked for the first time installs only the named skills.
@@ -297,38 +297,11 @@ func TestSyncRelocksWholeRepository(t *testing.T) {
 	contains(t, e.read(e.skill()), "two")
 	contains(t, e.read(e.installed("again")), "two")
 	lock := e.locked()
-	if got := lock["acme/skills"]; got.Commit != second || len(got.Skills) != 2 {
+	if got := lock["https://github.com/acme/skills"]; got.Commit != second || len(got.Skills) != 2 {
 		t.Fatalf("got lock %+v", got)
 	}
-	if got := lock["acme/other"].Commit; got != first {
-		t.Fatalf("acme/other moved to %s", got)
-	}
-}
-
-func TestOldFormatIsRejected(t *testing.T) {
-	e := newEnv(t)
-	const want = "format changed; see https://github.com/victorlacorte/skilt#readme"
-	untouched := func() {
-		t.Helper()
-		if _, err := os.Stat(e.skill()); !os.IsNotExist(err) {
-			t.Fatalf("installed: %v", err)
-		}
-	}
-
-	e.write(filepath.Join(e.catalog, "catalog.json"), `{"schemaVersion": 2, "skills": {"review": {"repository": "acme/skills", "path": "skills/review"}}}`)
-	e.fails(want, "", "sync", "--force")
-	untouched()
-	if _, err := os.Stat(e.lock()); !os.IsNotExist(err) {
-		t.Fatalf("wrote the lock: %v", err)
-	}
-
-	e.setCatalog(acme("", review))
-	const old = `{"schemaVersion": 1, "skills": {}}`
-	e.write(e.lock(), old)
-	e.fails(e.lock()+": the file "+want, "", "sync", "--force")
-	untouched()
-	if e.read(e.lock()) != old {
-		t.Fatal("the lock changed")
+	if got := lock["https://github.com/acme/other"].Commit; got != first {
+		t.Fatalf("https://github.com/acme/other moved to %s", got)
 	}
 }
 
@@ -375,7 +348,7 @@ func TestSyncWritesThroughSymlinkedLock(t *testing.T) {
 	}
 	e.ok("y\n", "sync")
 	linked()
-	contains(t, e.read(target), `"acme/skills"`)
+	contains(t, e.read(target), `"https://github.com/acme/skills"`)
 
 	// A dangling link is an error, not something to replace with a file.
 	if err := os.Remove(target); err != nil {
@@ -393,6 +366,25 @@ func TestSyncRejectsLockMismatch(t *testing.T) {
 	e.write(e.lock(), strings.ReplaceAll(e.read(e.lock()), first, other))
 	os.RemoveAll(filepath.Dir(e.skill()))
 	e.fails("does not match the lockfile", "", "sync")
+}
+
+func TestSyncRejectsInvalidLock(t *testing.T) {
+	e := newEnv(t)
+	e.ok("y\n", "sync")
+	e.release("two", "")
+	lock := e.read(e.lock())
+	for _, tc := range []struct{ old, new, want string }{
+		{"https://github.com/", "", `invalid repository "acme/skills"`},
+		{`"digest"`, `"extra": 1, "digest"`, "unknown object member"},
+	} {
+		bad := strings.Replace(lock, tc.old, tc.new, 1)
+		e.write(e.lock(), bad)
+		e.fails(tc.want, "", "sync", "--force")
+		contains(t, e.read(e.skill()), "one")
+		if e.read(e.lock()) != bad {
+			t.Fatal("the lock changed")
+		}
+	}
 }
 
 func TestSyncAsksBeforeUpdating(t *testing.T) {
@@ -489,7 +481,7 @@ func TestSyncRemovesDroppedSkills(t *testing.T) {
 	e.fails("needs confirmation", "", "sync")
 	e.ok("n\n", "sync")
 	e.read(e.skill())
-	contains(t, e.ok("y\n", "sync"), "unlock acme/skills\nremove review\n")
+	contains(t, e.ok("y\n", "sync"), "unlock https://github.com/acme/skills\nremove review\n")
 	if _, err := os.Stat(filepath.Dir(e.skill())); !os.IsNotExist(err) {
 		t.Fatalf("still installed: %v", err)
 	}
@@ -576,13 +568,13 @@ func TestSyncShowsOnePlanAndAsksOnce(t *testing.T) {
 	if e.snapshot() != before {
 		t.Fatal("declining wrote something")
 	}
-	contains(t, e.ok("y\n", "sync"), "lock acme/skills at "+first[:12]+" (HEAD)\ninstall again\ninstall gone\ninstall review\n")
+	contains(t, e.ok("y\n", "sync"), "lock https://github.com/acme/skills at "+first[:12]+" (HEAD)\ninstall again\ninstall gone\ninstall review\n")
 
 	second := e.release("two", "")
 	e.setCatalog(acme("main", both+`, "mine": "skills/review", "new": "skills/review"`))
 	e.write(e.skill(), "edited\n")
 	e.write(e.installed("mine"), "by hand\n")
-	plan := "lock acme/skills at " + second[:12] + " (refs/heads/main), was at " + first[:12] + "\n" +
+	plan := "lock https://github.com/acme/skills at " + second[:12] + " (refs/heads/main), was at " + first[:12] + "\n" +
 		"update again\n" +
 		"update mine (replaces a directory skilt did not install)\n" +
 		"install new\n" +
@@ -639,8 +631,8 @@ func TestSyncAsksOnlyWhenTheLockOrASkillWouldChange(t *testing.T) {
 	if e.snapshot() != before {
 		t.Fatal("something was written without a yes")
 	}
-	contains(t, e.ok("y\n", "sync"), "lock acme/skills at "+e.git("rev-parse", "HEAD")[:12]+" (refs/heads/main)\nApply")
-	if got := e.locked()["acme/skills"].Ref; got != "main" {
+	contains(t, e.ok("y\n", "sync"), "lock https://github.com/acme/skills at "+e.git("rev-parse", "HEAD")[:12]+" (refs/heads/main)\nApply")
+	if got := e.locked()["https://github.com/acme/skills"].Ref; got != "main" {
 		t.Fatalf("got ref %q", got)
 	}
 }
@@ -650,7 +642,7 @@ func TestUpgrade(t *testing.T) {
 	e.write(filepath.Join(e.upstream, "skills/other/SKILL.md"), "---\nname: other\n---\n")
 	first := e.release("one and a half", "")
 	e.git("clone", "-q", "--bare", ".", "../other.git")
-	second := `, "acme/other": {"skills": {"third": "skills/review"}}`
+	second := `, "https://github.com/acme/other": {"skills": {"third": "skills/review"}}`
 	both := review + `, "other": "skills/other"`
 	e.setCatalog(acme("", both+`, "gone": "skills/other"`) + second)
 	e.ok("y\n", "sync")
@@ -667,10 +659,10 @@ func TestUpgrade(t *testing.T) {
 	}
 
 	before := e.snapshot()
-	plan := "lock acme/skills at " + latest[:12] + " (HEAD), was at " + first[:12] + "\nupdate review\n"
-	contains(t, e.ok("", "upgrade", "--dry-run", "acme/skills"), plan)
-	e.fails("needs confirmation", "", "upgrade", "acme/skills")
-	out := e.ok("n\n", "upgrade", "acme/skills")
+	plan := "lock https://github.com/acme/skills at " + latest[:12] + " (HEAD), was at " + first[:12] + "\nupdate review\n"
+	contains(t, e.ok("", "upgrade", "--dry-run", "https://github.com/acme/skills"), plan)
+	e.fails("needs confirmation", "", "upgrade", "https://github.com/acme/skills")
+	out := e.ok("n\n", "upgrade", "https://github.com/acme/skills")
 	asksOnce(t, out)
 	contains(t, out, "--- installed/review/SKILL.md")
 	contains(t, out, "-one and a half\n+two\n")
@@ -679,14 +671,14 @@ func TestUpgrade(t *testing.T) {
 	}
 
 	// Neither another repository nor a skill that left the catalog is touched.
-	e.ok("y\n", "upgrade", "acme/skills")
+	e.ok("y\n", "upgrade", "https://github.com/acme/skills")
 	contains(t, e.read(e.skill()), "two")
 	lock := e.locked()
-	if got := lock["acme/skills"]; got.Commit != latest || len(got.Skills) != 2 {
+	if got := lock["https://github.com/acme/skills"]; got.Commit != latest || len(got.Skills) != 2 {
 		t.Fatalf("got lock %+v", got)
 	}
-	if got := lock["acme/other"].Commit; got != first {
-		t.Fatalf("acme/other moved to %s", got)
+	if got := lock["https://github.com/acme/other"].Commit; got != first {
+		t.Fatalf("https://github.com/acme/other moved to %s", got)
 	}
 	e.read(e.installed("gone"))
 	if _, err := os.Stat(e.installed("third")); !os.IsNotExist(err) {
@@ -700,7 +692,7 @@ func TestUpgrade(t *testing.T) {
 	// Without the skill installed, the diff is against the locked content.
 	out = e.ok("", "upgrade", "--dry-run", "--all")
 	contains(t, out, "--- locked/third/SKILL.md")
-	contains(t, out, "lock acme/other at "+latest[:12])
+	contains(t, out, "lock https://github.com/acme/other at "+latest[:12])
 	e.ok("", "upgrade", "--force", "--all")
 	contains(t, e.read(e.installed("third")), "two")
 	before = e.snapshot()
@@ -711,7 +703,7 @@ func TestUpgrade(t *testing.T) {
 
 	e.release("three", "")
 	e.write(e.skill(), "mine\n")
-	out = e.ok("n\n", "upgrade", "acme/skills")
+	out = e.ok("n\n", "upgrade", "https://github.com/acme/skills")
 	contains(t, out, "update review (discards local edits)")
 	contains(t, e.read(e.skill()), "mine")
 
@@ -735,7 +727,7 @@ func TestUpgradeFollowsRef(t *testing.T) {
 			e.ok("", "upgrade", "--force", "--all")
 			first = latest
 		}
-		if got := e.locked()["acme/skills"].Commit; got != first {
+		if got := e.locked()["https://github.com/acme/skills"].Commit; got != first {
 			t.Fatalf("ref %s: locked %s, want %s", ref, got, first)
 		}
 	}
@@ -743,9 +735,9 @@ func TestUpgradeFollowsRef(t *testing.T) {
 
 func TestUpgradeNeedsALockedRepository(t *testing.T) {
 	e := newEnv(t)
-	e.fails(`"acme/nope" is not in the catalog`, "", "upgrade", "acme/nope")
-	e.fails("acme/skills is not locked; run skilt sync first", "", "upgrade", "acme/skills")
-	e.fails("acme/skills is not locked; run skilt sync first", "", "upgrade", "--all")
+	e.fails(`"https://github.com/acme/nope" is not in the catalog`, "", "upgrade", "https://github.com/acme/nope")
+	e.fails("https://github.com/acme/skills is not locked; run skilt sync first", "", "upgrade", "https://github.com/acme/skills")
+	e.fails("https://github.com/acme/skills is not locked; run skilt sync first", "", "upgrade", "--all")
 }
 
 func TestUpgradeErrorsWriteNothing(t *testing.T) {
@@ -756,7 +748,7 @@ func TestUpgradeErrorsWriteNothing(t *testing.T) {
 	latest := e.release("two", "")
 
 	before := e.snapshot()
-	want := "review: acme/skills at " + latest + ": the patch does not apply"
+	want := "review: https://github.com/acme/skills at " + latest + ": the patch does not apply"
 	e.fails(want, "", "upgrade", "--force", "--all")
 	e.fails(want, "", "diff", "--upstream", "review")
 	if e.snapshot() != before {
@@ -771,7 +763,7 @@ func TestUpgradeErrorsWriteNothing(t *testing.T) {
 	e.git("commit", "-q", "-m", "move")
 	before = e.snapshot()
 	_, err := e.run("", "upgrade", "--force", "--all")
-	moved := `again: acme/skills has no "skills/review" at ` + e.git("rev-parse", "HEAD")
+	moved := `again: https://github.com/acme/skills has no "skills/review" at ` + e.git("rev-parse", "HEAD")
 	// The commit is the latest already, so there is no upgrade to suggest.
 	if err == nil || err.Error() != moved {
 		t.Fatalf("got %v, want %q", err, moved)
@@ -811,7 +803,7 @@ func TestHelpAndUsageErrors(t *testing.T) {
 		{"help", 0, []string{"\n  status  Compare", "\n  sync    Make", "\n  upgrade Move", "\n  diff    Show", "\n  doctor  Report"}},
 		{"status -h", 0, []string{"skilt status [flags]\n", "-catalog DIR\n"}},
 		{"sync -h", 0, []string{"skilt sync [flags] [NAME...]\n", "-catalog DIR\n", "-dry-run\n    \tshow what would change", "-force\n    \tdo not ask"}},
-		{"upgrade -h", 0, []string{"skilt upgrade [flags] OWNER/REPO...|--all\n", "-all\n", "-catalog DIR\n", "-dry-run\n", "-force\n"}},
+		{"upgrade -h", 0, []string{"skilt upgrade [flags] REPOSITORY...|--all\n", "-all\n", "-catalog DIR\n", "-dry-run\n", "-force\n"}},
 		{"diff --help", 0, []string{"skilt diff [flags] NAME\n", "-catalog DIR\n", "-upstream\n"}},
 		{"doctor -h", 0, []string{"skilt doctor [flags]\n", "-catalog DIR\n"}},
 		{"", 2, []string{"missing command", "Commands:"}},
@@ -821,7 +813,7 @@ func TestHelpAndUsageErrors(t *testing.T) {
 		{"status review", 2, []string{"status takes no names"}},
 		{"diff", 2, []string{"diff takes one name"}},
 		{"upgrade", 2, []string{"upgrade takes repositories or --all"}},
-		{"upgrade --all acme/skills", 2, []string{"upgrade takes repositories or --all"}},
+		{"upgrade --all https://github.com/acme/skills", 2, []string{"upgrade takes repositories or --all"}},
 		{"doctor review", 2, []string{"doctor takes no names"}},
 		{"diff review", 1, []string{"run skilt sync first"}},
 		{"doctor", 1, []string{"run skilt sync first"}},
@@ -854,12 +846,15 @@ func TestInvalidInput(t *testing.T) {
 	for _, tc := range []struct{ repos, want string }{
 		{acme("", `"../x": "a"`), "invalid skill name"},
 		{`"--upload-pack=x/y": {"skills": {"x": "a"}}`, "invalid repository"},
+		{`"acme/skills": {"skills": {}}`, `invalid repository "acme/skills" (want https://github.com/OWNER/REPO)`},
+		{`"https://github.com/acme/skills.git": {"skills": {}}`, "invalid repository"},
+		{`"https://example.com/acme/skills": {"skills": {}}`, "invalid repository"},
 		{acme("", `"x": "../a"`), "invalid path"},
 		{acme("-x", `"x": "a"`), "invalid ref"},
-		{`"acme/skills": {"skills": {}, "extra": 1}`, "unknown object member"},
-		{acme("", review) + ", " + acme("", `"again": "skills/review"`), `duplicate object member name "acme/skills"`},
-		{`"acme/skills": {"ref": "main"}`, `acme/skills: missing "skills"`},
-		{acme("", review) + `, "acme/other": {"skills": {"review": "a"}}`, "review is listed under both acme/other and acme/skills"},
+		{`"https://github.com/acme/skills": {"skills": {}, "extra": 1}`, "unknown object member"},
+		{acme("", review) + ", " + acme("", `"again": "skills/review"`), `duplicate object member name "https://github.com/acme/skills"`},
+		{`"https://github.com/acme/skills": {"ref": "main"}`, `https://github.com/acme/skills: missing "skills"`},
+		{acme("", review) + `, "https://github.com/acme/other": {"skills": {"review": "a"}}`, "review is listed under both https://github.com/acme/other and https://github.com/acme/skills"},
 		{acme("", `"review": "gone"`), "has no"},
 		{acme("gone", review), "no tag or branch"},
 	} {
@@ -948,7 +943,7 @@ func TestPatchThatDoesNotApply(t *testing.T) {
 	e.ok("y\n", "sync")
 	lock := e.read(e.lock())
 	e.write(e.patchFile(), "--- a/SKILL.md\n+++ b/SKILL.md\n@@ -4 +4 @@\n-other\n+mine\n")
-	e.fails("review: acme/skills at "+e.git("rev-parse", "HEAD")+": the patch does not apply", "", "sync", "--force")
+	e.fails("review: https://github.com/acme/skills at "+e.git("rev-parse", "HEAD")+": the patch does not apply", "", "sync", "--force")
 	contains(t, e.read(e.skill()), "one")
 	if e.read(e.lock()) != lock {
 		t.Fatal("the lock changed")
@@ -968,28 +963,6 @@ func TestPatchDirectoryIsStrict(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-}
-
-// Lockfiles used to list several patches for each skill.
-func TestLockWithPatchList(t *testing.T) {
-	e := newEnv(t)
-	first := e.release("two", "")
-	e.ok("y\n", "sync")
-	e.release("three", "")
-	lock := e.read(e.lock())
-	old := strings.Replace(lock, `"digest"`, `"patches": [{"name": "0001-x.patch", "sha256": "00"}], "digest"`, 1)
-	e.write(e.lock(), old)
-	e.fails(e.lock()+": the file format changed; see https://github.com/victorlacorte/skilt#readme", "", "sync", "--force")
-	if e.read(e.lock()) != old {
-		t.Fatal("the lock changed")
-	}
-
-	// Without the list, as the README says, sync keeps the commit.
-	e.write(e.lock(), lock)
-	e.write(e.patchFile(), "--- a/SKILL.md\n+++ b/SKILL.md\n@@ -4 +4 @@\n-two\n+mine\n")
-	e.ok("y\n", "sync")
-	contains(t, e.read(e.skill()), "mine")
-	contains(t, e.read(e.lock()), first)
 }
 
 func TestRename(t *testing.T) {
@@ -1145,7 +1118,7 @@ func TestDoctor(t *testing.T) {
 	e.addSkill("a", "interview") // Not in the catalog.
 	e.addSkill("b", "grilling")  // Installed as grill.
 	e.addSkill("c", "docs")      // Installed as docs.
-	e.addSkill("d", "plan")      // Its name installs a skill of acme/other.
+	e.addSkill("d", "plan")      // Its name installs a skill of https://github.com/acme/other.
 	e.addSkill("e", "tdd")       // Both of the above.
 	e.write(filepath.Join(e.upstream, "skills/nameless/SKILL.md"), "no frontmatter\n")
 	e.symlink("skills", filepath.Join(e.upstream, "elsewhere"))
@@ -1155,7 +1128,7 @@ func TestDoctor(t *testing.T) {
 See docs, then /plan.
 interviewer my-interview interview_2 2interview Interview interviewé`, "")
 	e.setCatalog(acme("", review+`, "docs": "skills/c", "grill": "skills/b", "testing": "skills/e"`) +
-		`, "acme/other": {"skills": {"plan": "skills/review", "tdd": "skills/review"}}`)
+		`, "https://github.com/acme/other": {"skills": {"plan": "skills/review", "tdd": "skills/review"}}`)
 
 	e.fails("is not locked; run skilt sync first", "", "doctor")
 	if _, err := os.Stat(e.lock()); !os.IsNotExist(err) {
@@ -1182,19 +1155,19 @@ interviewer my-interview interview_2 2interview Interview interviewé`, "")
 			t.Fatal("the lock changed")
 		}
 	}
-	const notes = `review: notes.md:1: "tdd" is installed as "testing"; that name is a skill from acme/other
+	const notes = `review: notes.md:1: "tdd" is installed as "testing"; that name is a skill from https://github.com/acme/other
 review: notes.md:3: "interview" is not in the catalog
 `
 	doctor(`review: SKILL.md:4: "grilling" is installed as "grill"
 review: SKILL.md:4: "interview" is not in the catalog
-review: SKILL.md:5: "plan" is not in the catalog; that name is a skill from acme/other
+review: SKILL.md:5: "plan" is not in the catalog; that name is a skill from https://github.com/acme/other
 ` + notes)
 
 	// A patch fixes the references before the next sync, and moves the lines.
 	e.patch(func(dir string) {
 		e.write(filepath.Join(dir, "SKILL.md"), "---\nname: review\n---\nAsk questions.\nUse grill.\nSee docs, then plan the work.\n")
 	})
-	doctor(`review: SKILL.md:6: "plan" is not in the catalog; that name is a skill from acme/other
+	doctor(`review: SKILL.md:6: "plan" is not in the catalog; that name is a skill from https://github.com/acme/other
 ` + notes)
 
 	e.setCatalog(acme("", review))
@@ -1205,12 +1178,12 @@ review: SKILL.md:5: "plan" is not in the catalog; that name is a skill from acme
 	doctor("No broken references found.\n")
 
 	e.setCatalog(acme("main", review))
-	e.fails("acme/skills is not locked; run skilt sync first", "", "doctor")
+	e.fails("https://github.com/acme/skills is not locked; run skilt sync first", "", "doctor")
 
 	// Failing to check is an error.
 	e.setCatalog(acme("", review))
 	if err := os.Rename(e.upstream, e.upstream+".gone"); err != nil {
 		t.Fatal(err)
 	}
-	e.fails("acme/skills: git: ", "", "doctor")
+	e.fails("https://github.com/acme/skills: git: ", "", "doctor")
 }

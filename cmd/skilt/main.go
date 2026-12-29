@@ -30,7 +30,7 @@ type command struct {
 var commands = []command{
 	{"status", "", "Compare installed skills with the lockfile, without the network", runStatus},
 	{"sync", " [NAME...]", "Make installed skills and their Claude Code links match the catalog", runSync},
-	{"upgrade", " OWNER/REPO...|--all", "Move locked repositories to the latest upstream commit", runUpgrade},
+	{"upgrade", " REPOSITORY...|--all", "Move locked repositories to the latest upstream commit", runUpgrade},
 	{"diff", " NAME", "Show local edits to a skill, or what upgrading changes", runDiff},
 	{"doctor", "", "Report references between skills that may be broken", runDoctor},
 }

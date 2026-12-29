@@ -17,7 +17,7 @@ import (
 
 var fullCommit = regexp.MustCompile(`^[0-9a-f]{40}$`)
 
-// Client fetches repositories into a temporary directory. Close removes it.
+// Client fetches repositories, given by URL, into a temporary directory. Close removes it.
 type Client struct {
 	tmp   string
 	repos map[string]string
@@ -33,8 +33,6 @@ func (c *Client) Close() error {
 	}
 	return os.RemoveAll(c.tmp)
 }
-
-func remoteURL(repository string) string { return "https://github.com/" + repository + ".git" }
 
 // Resolve turns ref into a commit. An empty ref means the HEAD of the default
 // branch. The returned name is empty when ref is already a commit.
@@ -69,7 +67,7 @@ func (c *Client) Resolve(ctx context.Context, repository, ref string) (name, com
 
 // listRefs maps ref names to commits, following annotated tags.
 func listRefs(ctx context.Context, repository string) (map[string]string, error) {
-	out, err := git.Run(ctx, "", "ls-remote", remoteURL(repository), "HEAD", "refs/heads/*", "refs/tags/*")
+	out, err := git.Run(ctx, "", "ls-remote", repository, "HEAD", "refs/heads/*", "refs/tags/*")
 	if err != nil {
 		return nil, err
 	}
@@ -195,7 +193,7 @@ func (c *Client) fetch(ctx context.Context, repository, commit string) (string, 
 	if _, err := git.Run(ctx, "", "init", "--quiet", "--bare", repo); err != nil {
 		return "", err
 	}
-	if _, err := git.Run(ctx, repo, "fetch", "--quiet", "--depth=1", "--no-tags", remoteURL(repository), commit); err != nil {
+	if _, err := git.Run(ctx, repo, "fetch", "--quiet", "--depth=1", "--no-tags", repository, commit); err != nil {
 		return "", err
 	}
 	c.repos[key] = repo
