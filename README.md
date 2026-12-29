@@ -29,6 +29,12 @@ skilt reads its catalog, lockfile and patches from `$XDG_CONFIG_HOME/skilt`, or 
 
 `skilt sync` writes `catalog.lock.json` next to it, with the commit, date and content digest of each skill. Commit both. A symlinked lockfile is updated through the link, so you can manage the directory with `stow --no-folding`.
 
+## Claude Code
+
+Claude Code reads `~/.claude/skills`, not `~/.agents/skills`, so `skilt sync` links each skill it installs: `~/.claude/skills/<name>` points to `../../.agents/skills/<name>`. It restores missing links, removes links into `~/.agents/skills` whose skill is gone, and creates `~/.claude/skills` if needed. With names, it only adds the links of those skills.
+
+A file, a directory or a link to somewhere else with a skill's name is reported and left alone. If `~/.claude` or `~/.claude/skills` is a symlink, skilt reports it and changes no links.
+
 ## Patching a skill
 
 Patches live in `patches/<name>/` in the catalog directory, are named like `0001-title.patch` and apply in number order. If one does not apply, `sync` stops before changing anything. They apply before the skill is renamed, so they use its upstream name.

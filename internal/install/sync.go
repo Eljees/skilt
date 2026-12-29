@@ -56,8 +56,8 @@ func (c change) describe() string {
 	return s
 }
 
-// Sync makes installed skills match the catalog. It works out every change and
-// asks every question before it writes anything.
+// Sync makes installed skills match the catalog and links them for Claude Code.
+// It works out every change and asks every question before it writes anything.
 func Sync(ctx context.Context, c *catalog.Catalog, d *Destination, o Options) error {
 	names := o.Names
 	if len(names) == 0 {
@@ -134,13 +134,18 @@ func Sync(ctx context.Context, c *catalog.Catalog, d *Destination, o Options) er
 		}
 	}
 
+	links, err := d.planLinks(names, adopt, changes, len(o.Names) == 0)
+	if err != nil {
+		return err
+	}
 	for _, ch := range changes {
 		fmt.Fprintln(o.Out, ch.describe())
 	}
 	for _, name := range blocked {
 		fmt.Fprintf(o.Out, "skip %s: %s is a symlink or a file\n", name, d.path(name))
 	}
-	if len(changes) == 0 && len(blocked) == 0 {
+	links.print(o.Out)
+	if len(changes) == 0 && len(blocked) == 0 && links.empty() {
 		fmt.Fprintln(o.Out, "Everything is in sync.")
 	}
 	if o.DryRun {
@@ -167,6 +172,11 @@ func Sync(ctx context.Context, c *catalog.Catalog, d *Destination, o Options) er
 		accepted = append(accepted, ch)
 	}
 
+	// Declining a change can change the links too.
+	if links, err = d.planLinks(names, adopt, accepted, len(o.Names) == 0); err != nil {
+		return fmt.Errorf("nothing was changed: %w", err)
+	}
+
 	if !reflect.DeepEqual(lock, c.Lock) {
 		if err := c.SaveLock(lock); err != nil {
 			return err
@@ -190,6 +200,9 @@ func Sync(ctx context.Context, c *catalog.Catalog, d *Destination, o Options) er
 			return fmt.Errorf("%s: %w", ch.name, err)
 		}
 		fmt.Fprintf(o.Out, "done: %s %s\n", ch.action, ch.name)
+	}
+	if err := d.applyLinks(links, o.Out); err != nil {
+		return err
 	}
 	return blockedError(blocked)
 }

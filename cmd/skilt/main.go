@@ -25,8 +25,9 @@ const usage = `Usage:
   skilt diff NAME [--catalog DIR]
 
 status  compares installed skills with the lockfile, without the network
-sync    makes ~/.agents/skills match the catalog and lockfile; it asks before
-        updating or removing an installed skill
+sync    makes ~/.agents/skills match the catalog and lockfile, and links the
+        skills into ~/.claude/skills; it asks before updating or removing an
+        installed skill
 diff    shows local edits to an installed skill
 
   --catalog DIR  catalog directory (default $XDG_CONFIG_HOME/skilt or ~/.config/skilt)

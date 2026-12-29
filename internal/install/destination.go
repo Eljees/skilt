@@ -41,29 +41,23 @@ type state struct {
 
 // Destination is a directory of installed skills.
 type Destination struct {
-	root  string
-	state state
+	root   string
+	claude string // ~/.claude/skills, which links into root.
+	state  state
 }
 
 // Open reads the state of ~/.agents/skills under home. It creates nothing.
 func Open(home string) (*Destination, error) {
 	root := filepath.Join(home, ".agents", "skills")
-	// Through a symlinked parent, skilt would write somewhere unexpected, such
-	// as a dotfiles checkout.
-	for _, dir := range []string{filepath.Dir(root), root} {
-		info, err := os.Lstat(dir)
-		if errors.Is(err, fs.ErrNotExist) {
-			continue
-		}
-		if err != nil {
-			return nil, err
-		}
-		if !info.IsDir() {
-			return nil, fmt.Errorf("%s must be a real directory, not a symlink or file", dir)
-		}
+	bad, err := notRealDir(root)
+	if err != nil {
+		return nil, err
 	}
-	d := &Destination{root: root}
-	err := catalog.ReadJSON(d.path(stateFile), &d.state)
+	if bad != "" {
+		return nil, fmt.Errorf("%s must be a real directory, not a symlink or file", bad)
+	}
+	d := &Destination{root: root, claude: filepath.Join(home, ".claude", "skills")}
+	err = catalog.ReadJSON(d.path(stateFile), &d.state)
 	if errors.Is(err, fs.ErrNotExist) {
 		d.state = state{stateVersion, map[string]installed{}}
 		return d, nil
@@ -80,6 +74,25 @@ func Open(home string) (*Destination, error) {
 		}
 	}
 	return d, nil
+}
+
+// notRealDir returns whichever of dir and its parent exists but is not a real
+// directory. Through a symlink, skilt would write somewhere unexpected, such as
+// a dotfiles checkout.
+func notRealDir(dir string) (string, error) {
+	for _, p := range []string{filepath.Dir(dir), dir} {
+		info, err := os.Lstat(p)
+		if errors.Is(err, fs.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return "", err
+		}
+		if !info.IsDir() {
+			return p, nil
+		}
+	}
+	return "", nil
 }
 
 func (d *Destination) path(name string) string { return filepath.Join(d.root, name) }

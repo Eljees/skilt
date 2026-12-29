@@ -91,6 +91,33 @@ func (e *env) setCatalog(skills string) {
 func (e *env) skill() string { return filepath.Join(e.home, ".agents/skills/review/SKILL.md") }
 func (e *env) lock() string  { return filepath.Join(e.catalog, "catalog.lock.json") }
 
+const reviewLink = "../../.agents/skills/review"
+
+func (e *env) claude(name string) string { return filepath.Join(e.home, ".claude/skills", name) }
+
+func (e *env) symlink(target, link string) {
+	e.t.Helper()
+	if err := os.MkdirAll(filepath.Dir(link), 0o755); err != nil {
+		e.t.Fatal(err)
+	}
+	if err := os.Symlink(target, link); err != nil {
+		e.t.Fatal(err)
+	}
+}
+
+// linked checks the link ~/.claude/skills/name; an empty target means that there
+// is nothing at all.
+func (e *env) linked(name, target string) {
+	e.t.Helper()
+	got, err := os.Readlink(e.claude(name))
+	if target == "" && !os.IsNotExist(err) {
+		e.t.Fatalf("%s exists: %q %v", name, got, err)
+	}
+	if target != "" && got != target {
+		e.t.Fatalf("%s links to %q, want %q: %v", name, got, target, err)
+	}
+}
+
 func (e *env) run(stdin string, args ...string) (string, error) {
 	var out bytes.Buffer
 	err := run(context.Background(), args, strings.NewReader(stdin), stdin != "", &out)
@@ -278,8 +305,11 @@ func TestSyncUnmanagedDirectory(t *testing.T) {
 	e.write(e.skill(), "from gh skill\n")
 	contains(t, e.ok("", "status"), "unmanaged")
 	e.fails("needs confirmation", "", "sync")
+	e.ok("n\n", "sync")
+	e.linked("review", "")
 	e.ok("y\n", "sync")
 	contains(t, e.ok("", "status"), "ok")
+	e.linked("review", reviewLink)
 }
 
 func TestSyncRemovesDroppedSkills(t *testing.T) {
@@ -314,6 +344,7 @@ func TestSyncNeverTouchesSymlinks(t *testing.T) {
 		t.Fatal(err)
 	}
 	e.fails("blocked", "", "sync", "--force")
+	e.linked("review", "")
 	contains(t, e.read(e.skill()), "authored")
 	if _, err := os.Readlink(link); err != nil {
 		t.Fatal(err)
@@ -495,4 +526,122 @@ func TestUpstreamDSStoreIsIgnored(t *testing.T) {
 	e.release("two", "v2.0.0")
 	e.ok("", "sync")
 	contains(t, e.ok("", "status"), "ok")
+}
+
+func TestSyncLinksSkillsForClaude(t *testing.T) {
+	e := newEnv(t)
+	out := e.ok("", "sync", "--dry-run")
+	contains(t, out, "link review")
+	e.linked("review", "")
+
+	contains(t, e.ok("", "sync"), "done: link review")
+	e.linked("review", reviewLink)
+	contains(t, e.read(filepath.Join(e.claude("review"), "SKILL.md")), "one")
+
+	// A missing link is repaired although the skill is in sync.
+	if err := os.Remove(e.claude("review")); err != nil {
+		t.Fatal(err)
+	}
+	contains(t, e.ok("", "sync", "--dry-run"), "link review")
+	e.linked("review", "")
+	out = e.ok("", "sync", "review")
+	contains(t, out, "done: link review")
+	if strings.Contains(out, "Everything is in sync") {
+		t.Fatalf("got %q", out)
+	}
+	e.linked("review", reviewLink)
+	contains(t, e.ok("", "sync"), "Everything is in sync")
+
+	// A declined removal keeps the link, an accepted one removes it.
+	e.setCatalog("")
+	contains(t, e.ok("", "sync", "--dry-run"), "unlink review")
+	e.linked("review", reviewLink)
+	e.ok("n\n", "sync")
+	e.linked("review", reviewLink)
+	contains(t, e.ok("y\n", "sync"), "done: unlink review")
+	e.linked("review", "")
+}
+
+func TestSyncLinksSkillKeptAtOldVersion(t *testing.T) {
+	e := newEnv(t)
+	e.ok("", "sync")
+	if err := os.Remove(e.claude("review")); err != nil {
+		t.Fatal(err)
+	}
+	e.write(e.skill(), "mine\n")
+	e.ok("n\n", "sync")
+	e.linked("review", reviewLink)
+}
+
+func TestSyncCleansDanglingLinks(t *testing.T) {
+	e := newEnv(t)
+	e.write(filepath.Join(e.home, "authored/SKILL.md"), "authored\n")
+	e.symlink("../authored", filepath.Join(e.home, ".agents/skills/authored"))
+	links := map[string]string{
+		"gone":     "../../.agents/skills/gone",
+		"absolute": filepath.Join(e.home, ".agents/skills/absolute"),
+		"authored": "../../.agents/skills/authored",
+		"direct":   "../../authored",
+		"broken":   "../../nowhere",
+	}
+	for name, target := range links {
+		e.symlink(target, e.claude(name))
+	}
+	e.write(e.claude("own/SKILL.md"), "own\n")
+
+	// With names, sync leaves other links alone.
+	e.ok("", "sync", "review")
+	e.linked("gone", links["gone"])
+
+	contains(t, e.ok("", "sync", "--dry-run"), "unlink gone")
+	e.linked("gone", links["gone"])
+	e.ok("", "sync")
+	e.linked("gone", "")
+	e.linked("absolute", "")
+	for _, name := range []string{"authored", "direct", "broken"} {
+		e.linked(name, links[name])
+	}
+	e.read(e.claude("own/SKILL.md")) // A directory is left alone.
+}
+
+func TestSyncLeavesOccupiedLinksAlone(t *testing.T) {
+	for kind, occupy := range map[string]func(e *env){
+		"file":      func(e *env) { e.write(e.claude("review"), "mine") },
+		"directory": func(e *env) { e.write(e.claude("review/SKILL.md"), "mine") },
+		"link":      func(e *env) { e.symlink("../../elsewhere", e.claude("review")) },
+	} {
+		t.Run(kind, func(t *testing.T) {
+			e := newEnv(t)
+			occupy(e)
+			before, err := os.Lstat(e.claude("review"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, args := range [][]string{{"sync", "--dry-run"}, {"sync", "--force"}, {"sync"}} {
+				out := e.ok("", args...)
+				contains(t, out, "skip link: "+e.claude("review"))
+			}
+			after, err := os.Lstat(e.claude("review"))
+			if err != nil || !os.SameFile(before, after) {
+				t.Fatalf("replaced: %v", err)
+			}
+		})
+	}
+}
+
+func TestSyncRefusesSymlinkedClaudeDirectory(t *testing.T) {
+	for _, dir := range []string{".claude", ".claude/skills"} {
+		t.Run(dir, func(t *testing.T) {
+			e := newEnv(t)
+			target := t.TempDir()
+			e.symlink(target, filepath.Join(e.home, dir))
+			for _, args := range [][]string{{"sync", "--dry-run"}, {"sync"}} {
+				contains(t, e.ok("", args...), "skip links: "+filepath.Join(e.home, dir))
+			}
+			e.read(e.skill())
+			if entries, err := os.ReadDir(target); err != nil || len(entries) != 0 {
+				t.Fatalf("wrote through the link: %v %v", entries, err)
+			}
+		})
+	}
 }
