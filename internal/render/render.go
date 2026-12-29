@@ -37,7 +37,7 @@ type File struct {
 // Skill renders upstream files into the skill installed as name: it applies
 // patches in order, then sets the name in SKILL.md.
 func Skill(ctx context.Context, name string, upstream []File, patches []catalog.Patch) ([]File, error) {
-	files, err := Patched(ctx, upstream, patches)
+	files, err := applyPatches(ctx, upstream, patches)
 	if err != nil {
 		return nil, err
 	}
@@ -52,8 +52,8 @@ func Skill(ctx context.Context, name string, upstream []File, patches []catalog.
 	return nil, errors.New("no SKILL.md")
 }
 
-// Patched applies patches to upstream files, without renaming the skill.
-func Patched(ctx context.Context, upstream []File, patches []catalog.Patch) ([]File, error) {
+// applyPatches applies patches to upstream files in order.
+func applyPatches(ctx context.Context, upstream []File, patches []catalog.Patch) ([]File, error) {
 	if err := checkPaths(upstream); err != nil {
 		return nil, err
 	}
@@ -215,49 +215,26 @@ type Side struct {
 
 // Diff returns a unified diff that is safe to print to a terminal.
 func Diff(ctx context.Context, before, after Side) (string, error) {
-	out, err := diff(ctx, before, after)
+	tmp, err := os.MkdirTemp("", "skilt-diff-")
+	if err != nil {
+		return "", err
+	}
+	defer os.RemoveAll(tmp)
+	for _, s := range []Side{before, after} {
+		if err := Write(filepath.Join(tmp, filepath.FromSlash(s.Label)), s.Files); err != nil {
+			return "", err
+		}
+	}
+	out, err := git.Isolated(ctx, tmp, nil, "diff", "--no-index", "--no-ext-diff", "--no-textconv", "--no-color", "--no-renames", "--no-prefix", "--", before.Label, after.Label)
+	// Exit status 1 means the directories differ.
+	var exit *exec.ExitError
+	if errors.As(err, &exit) && exit.ExitCode() == 1 {
+		err = nil
+	}
 	return strings.Map(func(r rune) rune {
 		if r != '\n' && r != '\t' && (r < ' ' || (r >= 0x7f && r < 0xa0)) {
 			return '\uFFFD'
 		}
 		return r
 	}, string(out)), err
-}
-
-// MakePatch returns a patch that turns before into after, or nothing if they
-// are equal.
-func MakePatch(ctx context.Context, before, after []File) ([]byte, error) {
-	patch, err := diff(ctx, Side{"a", before}, Side{"b", after}, "--binary")
-	if err != nil || len(patch) == 0 {
-		return nil, err
-	}
-	got, err := Patched(ctx, before, []catalog.Patch{{Name: "being created", Data: patch}})
-	if err != nil {
-		return nil, err
-	}
-	if Digest(got) != Digest(after) {
-		return nil, errors.New("the patch does not reproduce the edited files")
-	}
-	return patch, nil
-}
-
-func diff(ctx context.Context, before, after Side, flags ...string) ([]byte, error) {
-	tmp, err := os.MkdirTemp("", "skilt-diff-")
-	if err != nil {
-		return nil, err
-	}
-	defer os.RemoveAll(tmp)
-	for _, s := range []Side{before, after} {
-		if err := Write(filepath.Join(tmp, filepath.FromSlash(s.Label)), s.Files); err != nil {
-			return nil, err
-		}
-	}
-	args := append([]string{"diff", "--no-index", "--no-ext-diff", "--no-textconv", "--no-color", "--no-renames", "--no-prefix"}, flags...)
-	out, err := git.Isolated(ctx, tmp, nil, append(args, "--", before.Label, after.Label)...)
-	// Exit status 1 means the directories differ.
-	var exit *exec.ExitError
-	if errors.As(err, &exit) && exit.ExitCode() == 1 {
-		err = nil
-	}
-	return out, err
 }

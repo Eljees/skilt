@@ -15,7 +15,6 @@ import (
 	"path/filepath"
 	"regexp"
 	"slices"
-	"strconv"
 	"strings"
 	"time"
 )
@@ -179,36 +178,6 @@ func loadPatches(root string, skills map[string]Source) (map[string][]Patch, err
 		}
 	}
 	return patches, nil
-}
-
-// AddPatch writes data as the next patch for name and returns its path.
-func (c *Catalog) AddPatch(name, title string, data []byte) (string, error) {
-	next := 1
-	if existing := c.Patches[name]; len(existing) > 0 {
-		last, err := strconv.Atoi(existing[len(existing)-1].Name[:4])
-		if err != nil {
-			return "", err
-		}
-		next = last + 1
-	}
-	file := fmt.Sprintf("%04d-%s.patch", next, title)
-	if !patchPattern.MatchString(file) {
-		return "", fmt.Errorf("invalid patch title %q (use lowercase letters, digits and dashes)", title)
-	}
-	dir := filepath.Join(c.Dir, patchDir, name)
-	if err := os.MkdirAll(dir, 0o755); err != nil {
-		return "", err
-	}
-	p := filepath.Join(dir, file)
-	f, err := os.OpenFile(p, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644)
-	if err != nil {
-		return "", err
-	}
-	_, err = f.Write(data)
-	if err = errors.Join(err, f.Close()); err != nil {
-		return "", errors.Join(err, os.Remove(p))
-	}
-	return p, nil
 }
 
 // Names returns the catalog's skill names in order.

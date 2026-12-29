@@ -344,6 +344,7 @@ func TestInvalidInput(t *testing.T) {
 	e := newEnv(t)
 	e.fails("not in the catalog", "", "sync", "nope")
 	e.fails("unknown command", "", "nope")
+	e.fails("unknown command", "", "patch", "review")
 	e.fails("invalid usage", "", "status", "--force")
 	for _, tc := range []struct{ skills, want string }{
 		{`"../x": {"repository": "acme/skills", "path": "a"}`, "invalid skill name"},
@@ -363,45 +364,44 @@ func TestInvalidInput(t *testing.T) {
 
 func (e *env) patches() string { return filepath.Join(e.catalog, "patches/review") }
 
-// edit runs skilt patch and returns the directory to edit.
-func (e *env) edit() string {
+// patch saves what edit does to the upstream skill as a patch file, and then
+// undoes it upstream.
+func (e *env) patch(file string, edit func(dir string)) {
 	e.t.Helper()
-	out := e.ok("", "patch", "review")
-	dir, _, ok := strings.Cut(strings.TrimPrefix(out, "Edit the files in "), "\n")
-	if !ok {
-		e.t.Fatalf("got %q", out)
+	edit(filepath.Join(e.upstream, "skills/review"))
+	if err := os.MkdirAll(e.patches(), 0o755); err != nil {
+		e.t.Fatal(err)
 	}
-	e.t.Cleanup(func() { os.RemoveAll(dir) })
-	return dir
+	// Force, so that a patch can add files that Git ignores.
+	e.git("add", "--all", "--force")
+	e.git("diff", "--cached", "--binary", "--relative=skills/review", "--output="+filepath.Join(e.patches(), file))
+	e.git("reset", "-q", "--hard")
 }
 
-func TestPatchWorkflow(t *testing.T) {
+func TestPatchesApplyInOrder(t *testing.T) {
 	e := newEnv(t)
-	e.fails("run skilt sync first", "", "patch", "review")
 	e.write(filepath.Join(e.upstream, "skills/review/old.md"), "old\n")
 	first := e.release("one\ntwo\nthree", "v1.0.1")
 	e.ok("", "sync")
-	e.release("new upstream", "v2.0.0")
 
 	// Change, add (executable, binary, and ignored by Git) and delete files.
-	dir := e.edit()
-	e.write(filepath.Join(dir, "SKILL.md"), "---\nname: review\n---\none\nTWO \nthree\n")
-	e.write(filepath.Join(dir, "scripts/run.sh"), "#!/bin/sh\n")
-	if err := os.Chmod(filepath.Join(dir, "scripts/run.sh"), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	e.write(filepath.Join(dir, "logo.bin"), "\x00\x01\xff")
-	e.write(filepath.Join(dir, ".gitignore"), "logo.bin\n")
-	e.write(filepath.Join(dir, ".DS_Store"), "junk")
-	if err := os.Remove(filepath.Join(dir, "old.md")); err != nil {
-		t.Fatal(err)
-	}
-	contains(t, e.ok("", "patch", "review", "--save", dir, "--title", "louder"), "0001-louder.patch")
+	e.patch("0001-louder.patch", func(dir string) {
+		e.write(filepath.Join(dir, "SKILL.md"), "---\nname: review\n---\none\nTWO \nthree\n")
+		e.write(filepath.Join(dir, "scripts/run.sh"), "#!/bin/sh\n")
+		if err := os.Chmod(filepath.Join(dir, "scripts/run.sh"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		e.write(filepath.Join(dir, "logo.bin"), "\x00\x01\xff")
+		e.write(filepath.Join(dir, ".gitignore"), "logo.bin\n")
+		if err := os.Remove(filepath.Join(dir, "old.md")); err != nil {
+			t.Fatal(err)
+		}
+	})
+	e.release("new upstream", "v2.0.0")
 	contains(t, e.ok("", "status"), "patches changed")
-	e.fails("patches of review changed", "", "patch", "review", "--save", dir)
+	e.fails("patches of review changed", "", "diff", "review")
 
-	out := e.ok("y\n", "sync")
-	contains(t, out, "+TWO")
+	contains(t, e.ok("y\n", "sync"), "+TWO")
 	installed := filepath.Dir(e.skill())
 	contains(t, e.read(e.skill()), "TWO \n")
 	if got := e.read(filepath.Join(installed, "logo.bin")); got != "\x00\x01\xff" {
@@ -411,20 +411,15 @@ func TestPatchWorkflow(t *testing.T) {
 	if err != nil || info.Mode()&0o100 == 0 {
 		t.Fatalf("not executable: %v %v", info, err)
 	}
-	for _, name := range []string{"old.md", ".DS_Store", ".git"} {
-		if _, err := os.Stat(filepath.Join(installed, name)); !os.IsNotExist(err) {
-			t.Fatalf("%s is installed", name)
-		}
+	if _, err := os.Stat(filepath.Join(installed, "old.md")); !os.IsNotExist(err) {
+		t.Fatalf("old.md is installed: %v", err)
 	}
 	contains(t, e.ok("", "status"), "ok")
 	contains(t, e.read(e.lock()), first) // A patch does not move the commit.
 	contains(t, e.read(e.lock()), "0001-louder.patch")
 
-	// The second patch stacks on the first.
-	dir = e.edit()
-	contains(t, e.read(filepath.Join(dir, "SKILL.md")), "TWO")
-	e.write(filepath.Join(dir, "SKILL.md"), "---\nname: review\n---\none\nTHREE\nthree\n")
-	contains(t, e.ok("", "patch", "review", "--save", dir), "0002-edits.patch")
+	// The second patch only applies on top of the first.
+	e.write(filepath.Join(e.patches(), "0002-more.patch"), "--- a/SKILL.md\n+++ b/SKILL.md\n@@ -4,3 +4,3 @@\n one\n-TWO \n+THREE\n three\n")
 	e.ok("y\n", "sync")
 	contains(t, e.read(e.skill()), "THREE")
 
@@ -435,21 +430,7 @@ func TestPatchWorkflow(t *testing.T) {
 	e.ok("y\n", "sync")
 	contains(t, e.read(e.skill()), "two")
 	contains(t, e.read(filepath.Join(installed, "old.md")), "old")
-}
-
-func TestPatchSaveRefusals(t *testing.T) {
-	e := newEnv(t)
-	e.ok("", "sync")
-	e.fails("not created by skilt patch", "", "patch", "review", "--save", t.TempDir())
-	dir := e.edit()
-	e.fails("no edits", "", "patch", "review", "--save", dir)
-	e.write(filepath.Join(dir, "SKILL.md"), "no frontmatter\n")
-	e.fails("no frontmatter", "", "patch", "review", "--save", dir)
-	e.write(filepath.Join(dir, "SKILL.md"), "---\nname: review\n---\nx\n")
-	e.fails("invalid patch title", "", "patch", "review", "--save", dir, "--title", "../x")
-	if _, err := os.Stat(e.patches()); !os.IsNotExist(err) {
-		t.Fatalf("wrote a patch: %v", err)
-	}
+	contains(t, e.read(e.lock()), first)
 }
 
 func TestPatchThatDoesNotApply(t *testing.T) {
@@ -497,6 +478,7 @@ func TestRename(t *testing.T) {
 
 func TestDiffShowsLocalEdits(t *testing.T) {
 	e := newEnv(t)
+	e.fails("run skilt sync first", "", "diff", "review")
 	e.ok("", "sync")
 	if out := e.ok("", "diff", "review"); out != "" {
 		t.Fatalf("got %q", out)

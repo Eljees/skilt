@@ -31,13 +31,30 @@ skilt reads its catalog, lockfile and patches from `$XDG_CONFIG_HOME/skilt`, or 
 
 ## Patching a skill
 
+Patches live in `patches/<name>/` in the catalog directory, are named like `0001-title.patch` and apply in number order. If one does not apply, `sync` stops before changing anything. They apply before the skill is renamed, so they use its upstream name.
+
+skilt does not create patches. Use Git in a checkout of the upstream repository:
+
 ```sh
-skilt patch unslop                                  # prints a directory to edit
-skilt patch unslop --save DIR --title shorter-intro # saves the edits as a patch
+patches=~/.config/skilt/patches/unslop # in your catalog directory
+git clone https://github.com/cursor/plugins
+git -C plugins checkout COMMIT         # the skill's commit in catalog.lock.json
+cd plugins/pstack/skills/unslop        # the skill's path in catalog.json
+
+# If the skill already has patches, start from their result.
+# If it has none yet, skip both of these lines.
+git apply --index --directory="$(git rev-parse --show-prefix)" "$patches"/*.patch
+git commit -m patched
+
+# Edit the files, then save the changes. NNNN is 0001, or the next number
+# after the existing patches.
+git add -A .
+mkdir -p "$patches"
+git diff-index -p --cached --binary --relative HEAD > "$patches/NNNN-title.patch"
 skilt sync unslop
 ```
 
-Patches are stored in `patches/<name>/` in the catalog directory and apply in number order. If one does not apply, `sync` stops before changing anything.
+Without `--directory`, `git apply` run in a subdirectory silently skips the patches. `git diff-index` ignores your diff settings, such as `diff.noprefix`, which would change the paths in the patch.
 
 `skilt diff NAME` shows edits made directly to an installed skill.
 
