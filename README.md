@@ -9,6 +9,8 @@ skilt sync --catalog ./catalog
 skilt status --catalog ./catalog
 ```
 
+Flags come before names, as in `skilt sync --dry-run unslop`. `skilt help` lists the commands and `skilt COMMAND -h` shows the flags of one.
+
 ## Catalog
 
 skilt reads its catalog, lockfile and patches from `$XDG_CONFIG_HOME/skilt`, or `~/.config/skilt` when that variable is unset, empty or relative. `--catalog DIR` overrides it.

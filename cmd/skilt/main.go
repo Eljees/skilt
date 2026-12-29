@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"slices"
 	"strings"
 	"text/tabwriter"
 	"time"
@@ -19,21 +20,19 @@ import (
 	"github.com/victorlacorte/skilt/internal/install"
 )
 
-const usage = `Usage:
-  skilt status [--catalog DIR]
-  skilt sync [NAME...] [--catalog DIR] [--dry-run] [--force]
-  skilt diff NAME [--catalog DIR]
+type command struct {
+	name    string
+	args    string // What follows the flags, for help.
+	summary string
+	// run defines the command's flags, checks its arguments and does the work.
+	run func(ctx context.Context, flags *flag.FlagSet, args []string, confirm install.Confirm, out io.Writer) error
+}
 
-status  compares installed skills with the lockfile, without the network
-sync    makes ~/.agents/skills match the catalog and lockfile, and links the
-        skills into ~/.claude/skills; it asks before updating or removing an
-        installed skill
-diff    shows local edits to an installed skill
-
-  --catalog DIR  catalog directory (default $XDG_CONFIG_HOME/skilt or ~/.config/skilt)
-  --dry-run      show what would change
-  --force        do not ask, even when local edits would be lost
-`
+var commands = []command{
+	{"status", "", "Compare installed skills with the lockfile, without the network", runStatus},
+	{"sync", " [NAME...]", "Make installed skills and their Claude Code links match the catalog", runSync},
+	{"diff", " NAME", "Show local edits to an installed skill", runDiff},
+}
 
 var errUsage = errors.New("invalid usage")
 
@@ -45,7 +44,8 @@ func main() {
 	err = run(ctx, os.Args[1:], os.Stdin, interactive, os.Stdout)
 	switch {
 	case errors.Is(err, errUsage):
-		fmt.Fprintf(os.Stderr, "skilt: %v\n\n%s", err, usage)
+		fmt.Fprintf(os.Stderr, "skilt: %v\n\n", err)
+		usage(os.Stderr)
 		os.Exit(2)
 	case err != nil:
 		fmt.Fprintf(os.Stderr, "skilt: %v\n", err)
@@ -53,87 +53,102 @@ func main() {
 	}
 }
 
+func usage(w io.Writer) {
+	fmt.Fprint(w, "Usage: skilt COMMAND [flags] [NAME...]\n\nCommands:\n")
+	for _, c := range commands {
+		fmt.Fprintf(w, "  %-8s%s\n", c.name, c.summary)
+	}
+	fmt.Fprint(w, "\nRun 'skilt COMMAND -h' for the flags of a command.\n")
+}
+
 func run(ctx context.Context, args []string, in io.Reader, interactive bool, out io.Writer) error {
 	if len(args) == 0 {
 		return fmt.Errorf("%w: missing command", errUsage)
 	}
-	command := args[0]
-	flags := flag.NewFlagSet(command, flag.ContinueOnError)
-	flags.SetOutput(io.Discard)
-	dir := flags.String("catalog", "", "")
-	var dryRun, force bool
-	switch command {
-	case "status", "diff":
-	case "sync":
-		flags.BoolVar(&dryRun, "dry-run", false, "")
-		flags.BoolVar(&force, "force", false, "")
+	switch args[0] {
 	case "help", "-h", "-help", "--help":
-		fmt.Fprint(out, usage)
+		usage(out)
 		return nil
-	default:
-		return fmt.Errorf("%w: unknown command %q", errUsage, command)
 	}
+	i := slices.IndexFunc(commands, func(c command) bool { return c.name == args[0] })
+	if i < 0 {
+		return fmt.Errorf("%w: unknown command %q", errUsage, args[0])
+	}
+	c := commands[i]
+	flags := flag.NewFlagSet(c.name, flag.ContinueOnError)
+	// Otherwise the flag package prints its own errors and usage. main reports
+	// errors, and help that was asked for is printed below, to out.
+	flags.SetOutput(io.Discard)
+	err := c.run(ctx, flags, args[1:], prompt(ctx, in, interactive, out), out)
+	if errors.Is(err, flag.ErrHelp) {
+		fmt.Fprintf(out, "Usage: skilt %s [flags]%s\n\n%s.\n\nFlags:\n", c.name, c.args, c.summary)
+		flags.SetOutput(out)
+		flags.PrintDefaults()
+		return nil
+	}
+	return err
+}
 
-	// The flag package stops at the first name; keep going so flags can follow it.
-	var names []string
-	for rest := args[1:]; ; {
-		if err := flags.Parse(rest); errors.Is(err, flag.ErrHelp) {
-			fmt.Fprint(out, usage)
-			return nil
-		} else if err != nil {
-			return fmt.Errorf("%w: %v", errUsage, err)
-		}
-		if flags.NArg() == 0 {
-			break
-		}
-		names = append(names, flags.Arg(0))
-		rest = flags.Args()[1:]
-	}
-	if command == "status" && len(names) > 0 {
-		return fmt.Errorf("%w: status takes no names", errUsage)
-	}
-	if command == "diff" && len(names) != 1 {
-		return fmt.Errorf("%w: diff takes one name", errUsage)
-	}
-
-	home, err := os.UserHomeDir()
-	if err != nil {
+// parse parses the flags, which must all come before the names.
+func parse(flags *flag.FlagSet, args []string) error {
+	err := flags.Parse(args)
+	if errors.Is(err, flag.ErrHelp) {
 		return err
 	}
-	if *dir == "" {
+	if err != nil {
+		return fmt.Errorf("%w: %v", errUsage, err)
+	}
+	for _, arg := range flags.Args() {
+		if strings.HasPrefix(arg, "-") {
+			return fmt.Errorf("%w: flags must come before names: %s", errUsage, arg)
+		}
+	}
+	return nil
+}
+
+func catalogFlag(flags *flag.FlagSet) *string {
+	return flags.String("catalog", "", "read the catalog in `DIR` (default $XDG_CONFIG_HOME/skilt or ~/.config/skilt)")
+}
+
+// load reads the catalog in dir, or in the default directory if dir is empty,
+// and opens the destination that skills are installed into.
+func load(dir string) (*catalog.Catalog, *install.Destination, error) {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return nil, nil, err
+	}
+	if dir == "" {
 		// Not os.UserConfigDir, which is ~/Library/Application Support on macOS.
 		config := os.Getenv("XDG_CONFIG_HOME")
 		// The XDG specification says to ignore relative paths.
 		if !filepath.IsAbs(config) {
 			config = filepath.Join(home, ".config")
 		}
-		*dir = filepath.Join(config, "skilt")
+		dir = filepath.Join(config, "skilt")
 	}
-	c, err := catalog.Load(*dir)
+	c, err := catalog.Load(dir)
 	if err != nil {
-		return err
+		return nil, nil, err
 	}
 	d, err := install.Open(home)
 	if err != nil {
-		return err
+		return nil, nil, err
 	}
-
-	if command == "status" {
-		return status(c, d, out)
-	}
-	if command == "diff" {
-		text, err := install.LocalDiff(ctx, c, d, names[0])
-		fmt.Fprint(out, text)
-		return err
-	}
-	o := install.Options{Names: names, DryRun: dryRun, Out: out, Now: time.Now}
-	if !force {
-		o.Confirm = prompt(ctx, in, interactive, out)
-	}
-	return install.Sync(ctx, c, d, o)
+	return c, d, nil
 }
 
-func status(c *catalog.Catalog, d *install.Destination, out io.Writer) error {
+func runStatus(_ context.Context, flags *flag.FlagSet, args []string, _ install.Confirm, out io.Writer) error {
+	dir := catalogFlag(flags)
+	if err := parse(flags, args); err != nil {
+		return err
+	}
+	if flags.NArg() > 0 {
+		return fmt.Errorf("%w: status takes no names", errUsage)
+	}
+	c, d, err := load(*dir)
+	if err != nil {
+		return err
+	}
 	list, err := install.List(c, d)
 	if err != nil {
 		return err
@@ -151,6 +166,41 @@ func status(c *catalog.Catalog, d *install.Destination, out io.Writer) error {
 		fmt.Fprintln(w, line)
 	}
 	return w.Flush()
+}
+
+func runSync(ctx context.Context, flags *flag.FlagSet, args []string, confirm install.Confirm, out io.Writer) error {
+	dir := catalogFlag(flags)
+	dryRun := flags.Bool("dry-run", false, "show what would change, without changing it")
+	force := flags.Bool("force", false, "do not ask before updating or removing a skill, even if local edits would be lost")
+	if err := parse(flags, args); err != nil {
+		return err
+	}
+	c, d, err := load(*dir)
+	if err != nil {
+		return err
+	}
+	o := install.Options{Names: flags.Args(), DryRun: *dryRun, Out: out, Now: time.Now}
+	if !*force {
+		o.Confirm = confirm
+	}
+	return install.Sync(ctx, c, d, o)
+}
+
+func runDiff(ctx context.Context, flags *flag.FlagSet, args []string, _ install.Confirm, out io.Writer) error {
+	dir := catalogFlag(flags)
+	if err := parse(flags, args); err != nil {
+		return err
+	}
+	if flags.NArg() != 1 {
+		return fmt.Errorf("%w: diff takes one name", errUsage)
+	}
+	c, d, err := load(*dir)
+	if err != nil {
+		return err
+	}
+	text, err := install.LocalDiff(ctx, c, d, flags.Arg(0))
+	fmt.Fprint(out, text)
+	return err
 }
 
 func prompt(ctx context.Context, in io.Reader, interactive bool, out io.Writer) install.Confirm {

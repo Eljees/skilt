@@ -10,6 +10,15 @@ import (
 	"testing"
 )
 
+// TestMain lets a test run main, as the command, in a process of its own.
+func TestMain(m *testing.M) {
+	if os.Getenv("SKILT_TEST_MAIN") != "" {
+		main()
+		os.Exit(0)
+	}
+	os.Exit(m.Run())
+}
+
 // env is a temporary home, catalog and upstream repository. Git's insteadOf
 // setting redirects GitHub URLs to the local upstream.
 type env struct {
@@ -253,7 +262,7 @@ func TestSyncAsksBeforeUpdating(t *testing.T) {
 	}
 	e.fails("needs confirmation", "", "sync")
 	unchanged()
-	out := e.ok("", "sync", "review", "--dry-run")
+	out := e.ok("", "sync", "--dry-run", "review")
 	contains(t, out, "--- installed/review/SKILL.md")
 	contains(t, out, "-one")
 	contains(t, out, "+two")
@@ -368,6 +377,46 @@ func TestSyncRejectsUnsafeUpstream(t *testing.T) {
 	e.fails("symlink", "", "sync")
 	if _, err := os.Stat(e.lock()); !os.IsNotExist(err) {
 		t.Fatal("a failed sync wrote the lock")
+	}
+}
+
+// main alone picks the stream and the exit status, so run it as a process.
+func TestHelpAndUsageErrors(t *testing.T) {
+	newEnv(t)
+	t.Setenv("SKILT_TEST_MAIN", "1")
+	for _, tc := range []struct {
+		args   string
+		status int
+		want   []string
+	}{
+		{"help", 0, []string{"\n  status  Compare", "\n  sync    Make", "\n  diff    Show"}},
+		{"status -h", 0, []string{"skilt status [flags]\n", "-catalog DIR\n"}},
+		{"sync -h", 0, []string{"skilt sync [flags] [NAME...]\n", "-catalog DIR\n", "-dry-run\n    \tshow what would change", "-force\n    \tdo not ask"}},
+		{"diff --help", 0, []string{"skilt diff [flags] NAME\n", "-catalog DIR\n"}},
+		{"", 2, []string{"missing command", "Commands:"}},
+		{"nope", 2, []string{`unknown command "nope"`, "Commands:"}},
+		{"sync --nope", 2, []string{"not defined: -nope"}},
+		{"sync review --dry-run", 2, []string{"flags must come before names: --dry-run"}},
+		{"status review", 2, []string{"status takes no names"}},
+		{"diff", 2, []string{"diff takes one name"}},
+		{"diff review", 1, []string{"run skilt sync first"}},
+	} {
+		cmd := exec.Command(os.Args[0], strings.Fields(tc.args)...)
+		var stdout, stderr strings.Builder
+		cmd.Stdout, cmd.Stderr = &stdout, &stderr
+		if err := cmd.Run(); cmd.ProcessState == nil {
+			t.Fatal(err)
+		}
+		used, unused := &stdout, &stderr
+		if tc.status != 0 {
+			used, unused = &stderr, &stdout
+		}
+		if status := cmd.ProcessState.ExitCode(); status != tc.status || unused.Len() != 0 {
+			t.Fatalf("skilt %s: status %d, want %d\nstdout: %s\nstderr: %s", tc.args, status, tc.status, &stdout, &stderr)
+		}
+		for _, want := range tc.want {
+			contains(t, used.String(), want)
+		}
 	}
 }
 
