@@ -5,6 +5,7 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"path"
 	"path/filepath"
 	"regexp"
 	"strconv"
@@ -98,32 +99,77 @@ func (c *Client) Read(ctx context.Context, repository, commit, dir string) ([]re
 	if err != nil {
 		return nil, fmt.Errorf("%s has no %q at %s", repository, dir, commit)
 	}
-	out, err = git.Run(ctx, repo, "ls-tree", "-r", "-z", strings.TrimSpace(string(out)))
+	entries, err := list(ctx, repo, strings.TrimSpace(string(out)))
 	if err != nil {
 		return nil, fmt.Errorf("%s: %q is not a directory: %w", repository, dir, err)
 	}
 	var files []render.File
-	for entry := range strings.SplitSeq(strings.TrimSuffix(string(out), "\x00"), "\x00") {
-		meta, name, ok := strings.Cut(entry, "\t")
-		fields := strings.Fields(meta)
-		if !ok || len(fields) != 3 {
-			return nil, fmt.Errorf("unexpected git ls-tree output %q", entry)
+	for _, e := range entries {
+		if e.kind == "" {
+			return nil, fmt.Errorf("%s: %q is a symlink or submodule, which is not supported", repository, e.path)
 		}
-		f := render.File{Path: name}
-		switch fields[0] {
-		case "100644":
-			f.Kind = render.Regular
-		case "100755":
-			f.Kind = render.Executable
-		default:
-			return nil, fmt.Errorf("%s: %q is a symlink or submodule, which is not supported", repository, name)
-		}
-		if f.Data, err = git.Run(ctx, repo, "cat-file", "blob", fields[2]); err != nil {
+		f := render.File{Path: e.path, Kind: e.kind}
+		if f.Data, err = git.Run(ctx, repo, "cat-file", "blob", e.oid); err != nil {
 			return nil, err
 		}
 		files = append(files, f)
 	}
 	return files, nil
+}
+
+// Manifests returns every SKILL.md at commit, by the path of its directory. It
+// reads no other file, and skips a SKILL.md that is a symlink.
+func (c *Client) Manifests(ctx context.Context, repository, commit string) (map[string][]byte, error) {
+	repo, err := c.fetch(ctx, repository, commit)
+	if err != nil {
+		return nil, err
+	}
+	entries, err := list(ctx, repo, commit)
+	if err != nil {
+		return nil, err
+	}
+	manifests := map[string][]byte{}
+	for _, e := range entries {
+		if e.kind == "" || path.Base(e.path) != "SKILL.md" {
+			continue
+		}
+		data, err := git.Run(ctx, repo, "cat-file", "blob", e.oid)
+		if err != nil {
+			return nil, err
+		}
+		manifests[path.Dir(e.path)] = data
+	}
+	return manifests, nil
+}
+
+type entry struct {
+	path, oid string
+	kind      render.Kind // Empty for a symlink or a submodule.
+}
+
+// list returns everything but the directories under treeish.
+func list(ctx context.Context, repo, treeish string) ([]entry, error) {
+	out, err := git.Run(ctx, repo, "ls-tree", "-r", "-z", treeish)
+	if err != nil {
+		return nil, err
+	}
+	var entries []entry
+	for line := range strings.SplitSeq(strings.TrimSuffix(string(out), "\x00"), "\x00") {
+		meta, name, ok := strings.Cut(line, "\t")
+		fields := strings.Fields(meta)
+		if !ok || len(fields) != 3 {
+			return nil, fmt.Errorf("unexpected git ls-tree output %q", line)
+		}
+		e := entry{path: name, oid: fields[2]}
+		switch fields[0] {
+		case "100644":
+			e.kind = render.Regular
+		case "100755":
+			e.kind = render.Executable
+		}
+		entries = append(entries, e)
+	}
+	return entries, nil
 }
 
 func (c *Client) fetch(ctx context.Context, repository, commit string) (string, error) {

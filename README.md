@@ -56,6 +56,22 @@ Claude Code reads `~/.claude/skills`, not `~/.agents/skills`, so `skilt sync` li
 
 A file, a directory or a link to somewhere else with a skill's name is reported and left alone. If `~/.claude` or `~/.claude/skills` is a symlink, skilt reports it and changes no links.
 
+## References between skills
+
+Skills mention each other by name, and a mention breaks when the name does not lead to that skill on your machine. `skilt doctor` lists the places where a catalog skill, with its patches, mentions another skill of its repository that:
+
+- is not in the catalog,
+- is installed under another name, or
+- has the name of a skill you install from another repository.
+
+```
+grill-with-docs: SKILL.md:12: "interview" is not in the catalog
+```
+
+Matching is by whole name and case-sensitive. A match can be an ordinary word: a skill called `how` also matches "how". To fix a real reference, patch the text (see below), or add the skill to the catalog under its upstream name. Findings do not change the exit status.
+
+doctor fetches the locked commits, so it needs the network, and each repository must be locked by `skilt sync` first. It cannot detect references to repositories outside the catalog, and it does not look for references from one repository to another.
+
 ## Patching a skill
 
 Patches live in `patches/<name>/` in the catalog directory, are named like `0001-title.patch` and apply in number order. If one does not apply, `sync` stops before changing anything. They apply before the skill is renamed, so they use its upstream name.

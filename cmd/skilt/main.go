@@ -31,6 +31,7 @@ var commands = []command{
 	{"status", "", "Compare installed skills with the lockfile, without the network", runStatus},
 	{"sync", " [NAME...]", "Make installed skills and their Claude Code links match the catalog", runSync},
 	{"diff", " NAME", "Show local edits to an installed skill", runDiff},
+	{"doctor", "", "Report references between skills that may be broken", runDoctor},
 }
 
 var errUsage = errors.New("invalid usage")
@@ -109,23 +110,32 @@ func catalogFlag(flags *flag.FlagSet) *string {
 	return flags.String("catalog", "", "read the catalog in `DIR` (default $XDG_CONFIG_HOME/skilt or ~/.config/skilt)")
 }
 
-// load reads the catalog in dir, or in the default directory if dir is empty,
-// and opens the destination that skills are installed into.
-func load(dir string) (*catalog.Catalog, *install.Destination, error) {
-	home, err := os.UserHomeDir()
-	if err != nil {
-		return nil, nil, err
-	}
+// loadCatalog reads the catalog in dir, or in the default directory if dir is
+// empty.
+func loadCatalog(dir string) (*catalog.Catalog, error) {
 	if dir == "" {
 		// Not os.UserConfigDir, which is ~/Library/Application Support on macOS.
 		config := os.Getenv("XDG_CONFIG_HOME")
 		// The XDG specification says to ignore relative paths.
 		if !filepath.IsAbs(config) {
+			home, err := os.UserHomeDir()
+			if err != nil {
+				return nil, err
+			}
 			config = filepath.Join(home, ".config")
 		}
 		dir = filepath.Join(config, "skilt")
 	}
-	c, err := catalog.Load(dir)
+	return catalog.Load(dir)
+}
+
+// load reads the catalog and opens the destination that skills are installed into.
+func load(dir string) (*catalog.Catalog, *install.Destination, error) {
+	c, err := loadCatalog(dir)
+	if err != nil {
+		return nil, nil, err
+	}
+	home, err := os.UserHomeDir()
 	if err != nil {
 		return nil, nil, err
 	}
@@ -200,6 +210,31 @@ func runDiff(ctx context.Context, flags *flag.FlagSet, args []string, _ install.
 	text, err := install.LocalDiff(ctx, c, d, flags.Arg(0))
 	fmt.Fprint(out, text)
 	return err
+}
+
+func runDoctor(ctx context.Context, flags *flag.FlagSet, args []string, _ install.Confirm, out io.Writer) error {
+	dir := catalogFlag(flags)
+	if err := parse(flags, args); err != nil {
+		return err
+	}
+	if flags.NArg() > 0 {
+		return fmt.Errorf("%w: doctor takes no names", errUsage)
+	}
+	c, err := loadCatalog(*dir)
+	if err != nil {
+		return err
+	}
+	findings, err := install.Doctor(ctx, c)
+	if err != nil {
+		return err
+	}
+	for _, f := range findings {
+		fmt.Fprintln(out, f)
+	}
+	if len(findings) == 0 {
+		fmt.Fprintln(out, "No broken references found.")
+	}
+	return nil
 }
 
 func prompt(ctx context.Context, in io.Reader, interactive bool, out io.Writer) install.Confirm {

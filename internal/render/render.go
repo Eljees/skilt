@@ -27,6 +27,8 @@ const (
 	Symlink    Kind = "link" // Only read from installed skills; rendering rejects it.
 )
 
+var errNoName = errors.New("SKILL.md frontmatter has no name")
+
 // File is one file of a skill. Path is slash-separated and relative.
 type File struct {
 	Path string
@@ -103,31 +105,41 @@ func checkPaths(files []File) error {
 // rename sets the frontmatter name and leaves every other byte alone. It does
 // not re-serialize the YAML, so diffs against upstream stay small.
 func rename(manifest []byte, name string) ([]byte, error) {
-	var out []byte
-	inFrontmatter, done := false, false
-	for i, line := range slices.Collect(bytes.Lines(manifest)) {
+	current, start, end, err := findName(manifest)
+	if err != nil {
+		return nil, err
+	}
+	if current == name {
+		return manifest, nil
+	}
+	return slices.Concat(manifest[:start], []byte("name: "+name), manifest[end:]), nil
+}
+
+// Name returns the frontmatter name of a SKILL.md.
+func Name(manifest []byte) (string, error) {
+	name, _, _, err := findName(manifest)
+	return name, err
+}
+
+// findName returns the frontmatter name, and where its line starts and ends in
+// manifest, not counting the line ending.
+func findName(manifest []byte) (name string, start, end int, err error) {
+	for line := range bytes.Lines(manifest) {
 		text := bytes.TrimRight(line, "\r\n")
 		switch {
-		case i == 0:
+		case start == 0:
 			if string(text) != "---" {
-				return nil, errors.New("SKILL.md has no frontmatter")
+				return "", 0, 0, errors.New("SKILL.md has no frontmatter")
 			}
-			inFrontmatter = true
 		case string(text) == "---":
-			inFrontmatter = false
-		case inFrontmatter && !done && bytes.HasPrefix(text, []byte("name:")):
-			done = true
-			if current := strings.Trim(strings.TrimSpace(string(text[len("name:"):])), `"'`); current != name {
-				out = append(append(append(out, "name: "...), name...), line[len(text):]...)
-				continue
-			}
+			return "", 0, 0, errNoName
+		case bytes.HasPrefix(text, []byte("name:")):
+			name = strings.Trim(strings.TrimSpace(string(text[len("name:"):])), `"'`)
+			return name, start, start + len(text), nil
 		}
-		out = append(out, line...)
+		start += len(line)
 	}
-	if !done {
-		return nil, errors.New("SKILL.md frontmatter has no name")
-	}
-	return out, nil
+	return "", 0, 0, errNoName
 }
 
 // Digest hashes paths, kinds and contents, independent of order.

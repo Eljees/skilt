@@ -522,17 +522,20 @@ func TestHelpAndUsageErrors(t *testing.T) {
 		status int
 		want   []string
 	}{
-		{"help", 0, []string{"\n  status  Compare", "\n  sync    Make", "\n  diff    Show"}},
+		{"help", 0, []string{"\n  status  Compare", "\n  sync    Make", "\n  diff    Show", "\n  doctor  Report"}},
 		{"status -h", 0, []string{"skilt status [flags]\n", "-catalog DIR\n"}},
 		{"sync -h", 0, []string{"skilt sync [flags] [NAME...]\n", "-catalog DIR\n", "-dry-run\n    \tshow what would change", "-force\n    \tdo not ask"}},
 		{"diff --help", 0, []string{"skilt diff [flags] NAME\n", "-catalog DIR\n"}},
+		{"doctor -h", 0, []string{"skilt doctor [flags]\n", "-catalog DIR\n"}},
 		{"", 2, []string{"missing command", "Commands:"}},
 		{"nope", 2, []string{`unknown command "nope"`, "Commands:"}},
 		{"sync --nope", 2, []string{"not defined: -nope"}},
 		{"sync review --dry-run", 2, []string{"flags must come before names: --dry-run"}},
 		{"status review", 2, []string{"status takes no names"}},
 		{"diff", 2, []string{"diff takes one name"}},
+		{"doctor review", 2, []string{"doctor takes no names"}},
 		{"diff review", 1, []string{"run skilt sync first"}},
+		{"doctor", 1, []string{"run skilt sync first"}},
 	} {
 		cmd := exec.Command(os.Args[0], strings.Fields(tc.args)...)
 		var stdout, stderr strings.Builder
@@ -828,4 +831,89 @@ func TestSyncRefusesSymlinkedClaudeDirectory(t *testing.T) {
 			}
 		})
 	}
+}
+
+// addSkill adds an upstream skill in skills/dir, to be committed by release.
+func (e *env) addSkill(dir, name string) {
+	e.write(filepath.Join(e.upstream, "skills", dir, "SKILL.md"), "---\nname: "+name+"\n---\n")
+}
+
+func TestDoctor(t *testing.T) {
+	e := newEnv(t)
+	e.git("clone", "-q", "--bare", ".", "../other.git")
+	// The names that doctor looks for are in the frontmatter, not the paths.
+	e.addSkill("a", "interview") // Not in the catalog.
+	e.addSkill("b", "grilling")  // Installed as grill.
+	e.addSkill("c", "docs")      // Installed as docs.
+	e.addSkill("d", "plan")      // Its name installs a skill of acme/other.
+	e.addSkill("e", "tdd")       // Both of the above.
+	e.write(filepath.Join(e.upstream, "skills/nameless/SKILL.md"), "no frontmatter\n")
+	e.symlink("skills", filepath.Join(e.upstream, "elsewhere"))
+	e.write(filepath.Join(e.upstream, "skills/review/notes.md"), "tdd\r\n\ninterview, (interview)\n")
+	e.write(filepath.Join(e.upstream, "skills/review/image.bin"), "interview\x00")
+	e.release(`Use interview and grilling.
+See docs, then /plan.
+interviewer my-interview interview_2 2interview Interview interviewé`, "")
+	e.setCatalog(acme("", review+`, "docs": "skills/c", "grill": "skills/b", "testing": "skills/e"`) +
+		`, "acme/other": {"skills": {"plan": "skills/review", "tdd": "skills/review"}}`)
+
+	e.fails("is not locked; run skilt sync first", "", "doctor")
+	if _, err := os.Stat(e.lock()); !os.IsNotExist(err) {
+		t.Fatalf("wrote the lock: %v", err)
+	}
+
+	if out := e.ok("", "sync"); strings.Contains(out, "is not in the catalog") {
+		t.Fatalf("sync ran doctor: %q", out)
+	}
+	lock := e.read(e.lock())
+	// Doctor neither reads nor writes what is installed.
+	if err := os.RemoveAll(e.home); err != nil {
+		t.Fatal(err)
+	}
+	doctor := func(want string) {
+		t.Helper()
+		if got := e.ok("", "doctor"); got != want {
+			t.Fatalf("got:\n%swant:\n%s", got, want)
+		}
+		if _, err := os.Stat(e.home); !os.IsNotExist(err) {
+			t.Fatalf("wrote to HOME: %v", err)
+		}
+		if e.read(e.lock()) != lock {
+			t.Fatal("the lock changed")
+		}
+	}
+	const notes = `review: notes.md:1: "tdd" is installed as "testing"; that name is a skill from acme/other
+review: notes.md:3: "interview" is not in the catalog
+`
+	doctor(`review: SKILL.md:4: "grilling" is installed as "grill"
+review: SKILL.md:4: "interview" is not in the catalog
+review: SKILL.md:5: "plan" is not in the catalog; that name is a skill from acme/other
+` + notes)
+
+	// A patch fixes the references before the next sync, and moves the lines.
+	e.patch("0001-references.patch", func(dir string) {
+		e.write(filepath.Join(dir, "SKILL.md"), "---\nname: review\n---\nAsk questions.\nUse grill.\nSee docs, then plan the work.\n")
+	})
+	doctor(`review: SKILL.md:6: "plan" is not in the catalog; that name is a skill from acme/other
+` + notes)
+
+	e.setCatalog(acme("", review))
+	if err := os.RemoveAll(e.patches()); err != nil {
+		t.Fatal(err)
+	}
+	e.patch("0001-none.patch", func(dir string) {
+		e.write(filepath.Join(dir, "SKILL.md"), "---\nname: review\n---\nAsk questions.\n")
+		e.write(filepath.Join(dir, "notes.md"), "Nothing.\n")
+	})
+	doctor("No broken references found.\n")
+
+	e.setCatalog(acme("main", review))
+	e.fails("acme/skills is not locked; run skilt sync first", "", "doctor")
+
+	// Failing to check is an error.
+	e.setCatalog(acme("", review))
+	if err := os.Rename(e.upstream, e.upstream+".gone"); err != nil {
+		t.Fatal(err)
+	}
+	e.fails("acme/skills: git: ", "", "doctor")
 }
