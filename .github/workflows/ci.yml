@@ -8,6 +8,11 @@ on:
 permissions:
   contents: read
 
+# macOS runners can queue for minutes, so do not test superseded commits.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   test:
     strategy:
