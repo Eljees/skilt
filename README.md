@@ -46,7 +46,7 @@ Each key is a GitHub `owner/repo`. Under `skills`, keys are installed names, whi
 
 All skills of a repository come from one commit, which `skilt sync` records in `catalog.lock.json`, next to the catalog, with the content digest of each skill. Commit both files. A symlinked lockfile is updated through the link, so you can manage the directory with `stow --no-folding`.
 
-A new repository is locked to its `ref`, or without one to the HEAD of its default branch. A skill added later comes from the same commit. The commit only moves when you change the `ref`, which locks all the repository's skills again. When it moves, `skilt sync NAME` syncs all of that repository's skills, named or not, so that they stay on one commit.
+A new repository is locked to its `ref`, or without one to the HEAD of its default branch. A skill added later comes from the same commit. The commit only moves when you change the `ref`, which locks all the repository's skills again, or when you [upgrade](#upgrading). When it moves, `skilt sync NAME` syncs all of that repository's skills, named or not, so that they stay on one commit.
 
 A catalog or lockfile with a `schemaVersion` uses an older format and is rejected. Rewrite `catalog.json` as above and delete `catalog.lock.json`, so that `sync` writes a new one.
 
@@ -59,6 +59,14 @@ Then it asks once. Unless you answer yes, it writes nothing. There is no questio
 Without a terminal, a `sync` that would ask fails without writing, so scripts need `--force`, which skips the question. `--dry-run` shows the plan and stops. If you edit a skill while the question is open, `sync` stops before writing anything.
 
 A skill blocked by a symlink or a file is not part of the plan: `sync` reports it, carries out the rest and exits with an error.
+
+## Upgrading
+
+`skilt upgrade OWNER/REPO...` moves locked repositories to the latest commit of their `ref`: the tip of a branch, or without a `ref` the HEAD of the default branch. `skilt upgrade --all` does it for every repository in the catalog. A repository pinned to a commit does not move. One pinned to a tag stays on that tag, so it only moves if the tag itself was moved upstream. To go to another version, change `ref` and run `skilt sync`.
+
+An upgrade is a `sync` of the chosen repositories' skills that resolves their refs again: it shows the plan, asks once, and takes `--dry-run` and `--force`. It removes no skill and leaves other repositories alone. As in `sync`, each diff starts from the installed skill, or from the locked one if the skill is not installed. To see only what changed upstream in one skill, patches included, run `skilt diff --upstream NAME`, which writes nothing.
+
+If a patch no longer applies at the new commit, or a skill's path is gone, the error names the skill and the commit, and nothing is written. Fix a moved path in `catalog.json`. For a patch, check out the commit from the error and remake it, and any that follow it, as under [Patching a skill](#patching-a-skill). In both cases, run `skilt upgrade` again rather than `skilt sync`, which would still use the old commit.
 
 ## Claude Code
 

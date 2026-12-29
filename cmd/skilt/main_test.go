@@ -236,7 +236,7 @@ func TestSyncAddsSkillsAtTheLockedCommit(t *testing.T) {
 
 	lock := e.read(e.lock())
 	e.setCatalog(acme("", review+`, "other": "skills/other"`))
-	e.fails(`other: acme/skills has no "skills/other" at `+first, "", "sync")
+	e.fails(`other: acme/skills has no "skills/other" at `+first+"; to move to the latest commit, run skilt upgrade acme/skills", "", "sync")
 	if e.read(e.lock()) != lock {
 		t.Fatal("the lock changed")
 	}
@@ -257,6 +257,20 @@ func TestSyncAddsSkillsAtTheLockedCommit(t *testing.T) {
 	e.ok("y\n", "sync")
 	if got := e.locked()["acme/skills"].Skills; len(got) != 1 {
 		t.Fatalf("got skills %+v", got)
+	}
+}
+
+func TestSyncSuggestsNoUpgradeForACommitPin(t *testing.T) {
+	e := newEnv(t)
+	first := e.git("rev-parse", "HEAD")
+	e.setCatalog(acme(first, review))
+	e.ok("", "sync", "--force")
+
+	e.setCatalog(acme(first, review+`, "other": "skills/other"`))
+	_, err := e.run("", "sync")
+	want := `other: acme/skills has no "skills/other" at ` + first
+	if err == nil || err.Error() != want {
+		t.Fatalf("got %v, want %q", err, want)
 	}
 }
 
@@ -631,6 +645,161 @@ func TestSyncAsksOnlyWhenTheLockOrASkillWouldChange(t *testing.T) {
 	}
 }
 
+func TestUpgrade(t *testing.T) {
+	e := newEnv(t)
+	e.write(filepath.Join(e.upstream, "skills/other/SKILL.md"), "---\nname: other\n---\n")
+	first := e.release("one and a half", "")
+	e.git("clone", "-q", "--bare", ".", "../other.git")
+	second := `, "acme/other": {"skills": {"third": "skills/review"}}`
+	both := review + `, "other": "skills/other"`
+	e.setCatalog(acme("", both+`, "gone": "skills/other"`) + second)
+	e.ok("y\n", "sync")
+
+	latest := e.release("two", "")
+	e.git("push", "-q", "../other.git", "main")
+	e.setCatalog(acme("", both) + second)
+	if err := os.RemoveAll(filepath.Dir(e.installed("third"))); err != nil {
+		t.Fatal(err)
+	}
+	unchanged, err := os.Stat(filepath.Dir(e.installed("other")))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	before := e.snapshot()
+	plan := "lock acme/skills at " + latest[:12] + " (HEAD), was at " + first[:12] + "\nupdate review\n"
+	contains(t, e.ok("", "upgrade", "--dry-run", "acme/skills"), plan)
+	e.fails("needs confirmation", "", "upgrade", "acme/skills")
+	out := e.ok("n\n", "upgrade", "acme/skills")
+	asksOnce(t, out)
+	contains(t, out, "--- installed/review/SKILL.md")
+	contains(t, out, "-one and a half\n+two\n")
+	if e.snapshot() != before {
+		t.Fatal("something was written without a yes")
+	}
+
+	// Neither another repository nor a skill that left the catalog is touched.
+	e.ok("y\n", "upgrade", "acme/skills")
+	contains(t, e.read(e.skill()), "two")
+	lock := e.locked()
+	if got := lock["acme/skills"]; got.Commit != latest || len(got.Skills) != 2 {
+		t.Fatalf("got lock %+v", got)
+	}
+	if got := lock["acme/other"].Commit; got != first {
+		t.Fatalf("acme/other moved to %s", got)
+	}
+	e.read(e.installed("gone"))
+	if _, err := os.Stat(e.installed("third")); !os.IsNotExist(err) {
+		t.Fatalf("installed a skill of another repository: %v", err)
+	}
+	if now, err := os.Stat(filepath.Dir(e.installed("other"))); err != nil || !os.SameFile(unchanged, now) {
+		t.Fatalf("rewrote a skill whose content did not change: %v", err)
+	}
+	contains(t, e.read(filepath.Join(e.home, ".agents/skills/.skilt-state.json")), latest)
+
+	// Without the skill installed, the diff is against the locked content.
+	out = e.ok("", "upgrade", "--dry-run", "--all")
+	contains(t, out, "--- locked/third/SKILL.md")
+	contains(t, out, "lock acme/other at "+latest[:12])
+	e.ok("", "upgrade", "--force", "--all")
+	contains(t, e.read(e.installed("third")), "two")
+	before = e.snapshot()
+	contains(t, e.ok("", "upgrade", "--all"), "Everything is in sync.")
+	if e.snapshot() != before {
+		t.Fatal("an upgrade with nothing to do wrote something")
+	}
+
+	e.release("three", "")
+	e.write(e.skill(), "mine\n")
+	out = e.ok("n\n", "upgrade", "acme/skills")
+	contains(t, out, "update review (discards local edits)")
+	contains(t, e.read(e.skill()), "mine")
+
+	// Without names, Sync would remove everything.
+	e.setCatalog("")
+	e.ok("", "upgrade", "--force", "--all")
+	e.read(e.skill())
+}
+
+func TestUpgradeFollowsRef(t *testing.T) {
+	e := newEnv(t)
+	first := e.git("rev-parse", "HEAD")
+	e.git("branch", "stable")
+	for _, ref := range []string{"v1.0.0", first, "stable"} {
+		e.setCatalog(acme(ref, review))
+		e.ok("", "sync", "--force")
+		latest := e.release("after "+ref, "")
+		contains(t, e.ok("", "upgrade", "--all"), "Everything is in sync.")
+		if ref == "stable" {
+			e.git("branch", "-f", "stable")
+			e.ok("", "upgrade", "--force", "--all")
+			first = latest
+		}
+		if got := e.locked()["acme/skills"].Commit; got != first {
+			t.Fatalf("ref %s: locked %s, want %s", ref, got, first)
+		}
+	}
+}
+
+func TestUpgradeNeedsALockedRepository(t *testing.T) {
+	e := newEnv(t)
+	e.fails(`"acme/nope" is not in the catalog`, "", "upgrade", "acme/nope")
+	e.fails("acme/skills is not locked; run skilt sync first", "", "upgrade", "acme/skills")
+	e.fails("acme/skills is not locked; run skilt sync first", "", "upgrade", "--all")
+}
+
+func TestUpgradeErrorsWriteNothing(t *testing.T) {
+	e := newEnv(t)
+	e.setCatalog(acme("", review+`, "again": "skills/review"`))
+	patch := filepath.Join(e.catalog, "patches/review/0001-mine.patch")
+	e.write(patch, "--- a/SKILL.md\n+++ b/SKILL.md\n@@ -4 +4 @@\n-one\n+patched\n")
+	e.ok("y\n", "sync")
+	latest := e.release("two", "")
+
+	before := e.snapshot()
+	want := "review: acme/skills at " + latest + ": patch 0001-mine.patch does not apply"
+	e.fails(want, "", "upgrade", "--force", "--all")
+	e.fails(want, "", "diff", "--upstream", "review")
+	if e.snapshot() != before {
+		t.Fatal("a failed upgrade wrote something")
+	}
+
+	if err := os.Remove(patch); err != nil {
+		t.Fatal(err)
+	}
+	e.ok("", "sync", "--force")
+	e.git("mv", "skills/review", "skills/moved")
+	e.git("commit", "-q", "-m", "move")
+	before = e.snapshot()
+	_, err := e.run("", "upgrade", "--force", "--all")
+	moved := `again: acme/skills has no "skills/review" at ` + e.git("rev-parse", "HEAD")
+	// The commit is the latest already, so there is no upgrade to suggest.
+	if err == nil || err.Error() != moved {
+		t.Fatalf("got %v, want %q", err, moved)
+	}
+	if e.snapshot() != before {
+		t.Fatal("a failed upgrade wrote something")
+	}
+}
+
+func TestDiffUpstream(t *testing.T) {
+	e := newEnv(t)
+	e.write(filepath.Join(e.catalog, "patches/review/0001-mine.patch"), "--- a/SKILL.md\n+++ b/SKILL.md\n@@ -4 +4,2 @@\n one\n+patched\n")
+	e.ok("y\n", "sync")
+	if out := e.ok("", "diff", "--upstream", "review"); out != "" {
+		t.Fatalf("got diff %q", out)
+	}
+	e.release("zero\none", "")
+	e.write(e.skill(), "mine\n")
+	before := e.snapshot()
+	out := e.ok("", "diff", "--upstream", "review")
+	contains(t, out, "--- locked/review/SKILL.md\n+++ latest/review/SKILL.md\n")
+	contains(t, out, "+zero\n one\n patched\n")
+	if strings.Contains(out, "mine") || e.snapshot() != before {
+		t.Fatalf("read or wrote the installed skill: %q", out)
+	}
+}
+
 // main alone picks the stream and the exit status, so run it as a process.
 func TestHelpAndUsageErrors(t *testing.T) {
 	newEnv(t)
@@ -640,10 +809,11 @@ func TestHelpAndUsageErrors(t *testing.T) {
 		status int
 		want   []string
 	}{
-		{"help", 0, []string{"\n  status  Compare", "\n  sync    Make", "\n  diff    Show", "\n  doctor  Report"}},
+		{"help", 0, []string{"\n  status  Compare", "\n  sync    Make", "\n  upgrade Move", "\n  diff    Show", "\n  doctor  Report"}},
 		{"status -h", 0, []string{"skilt status [flags]\n", "-catalog DIR\n"}},
 		{"sync -h", 0, []string{"skilt sync [flags] [NAME...]\n", "-catalog DIR\n", "-dry-run\n    \tshow what would change", "-force\n    \tdo not ask"}},
-		{"diff --help", 0, []string{"skilt diff [flags] NAME\n", "-catalog DIR\n"}},
+		{"upgrade -h", 0, []string{"skilt upgrade [flags] OWNER/REPO...|--all\n", "-all\n", "-catalog DIR\n", "-dry-run\n", "-force\n"}},
+		{"diff --help", 0, []string{"skilt diff [flags] NAME\n", "-catalog DIR\n", "-upstream\n"}},
 		{"doctor -h", 0, []string{"skilt doctor [flags]\n", "-catalog DIR\n"}},
 		{"", 2, []string{"missing command", "Commands:"}},
 		{"nope", 2, []string{`unknown command "nope"`, "Commands:"}},
@@ -651,6 +821,8 @@ func TestHelpAndUsageErrors(t *testing.T) {
 		{"sync review --dry-run", 2, []string{"flags must come before names: --dry-run"}},
 		{"status review", 2, []string{"status takes no names"}},
 		{"diff", 2, []string{"diff takes one name"}},
+		{"upgrade", 2, []string{"upgrade takes repositories or --all"}},
+		{"upgrade --all acme/skills", 2, []string{"upgrade takes repositories or --all"}},
 		{"doctor review", 2, []string{"doctor takes no names"}},
 		{"diff review", 1, []string{"run skilt sync first"}},
 		{"doctor", 1, []string{"run skilt sync first"}},

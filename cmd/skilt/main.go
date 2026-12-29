@@ -30,7 +30,8 @@ type command struct {
 var commands = []command{
 	{"status", "", "Compare installed skills with the lockfile, without the network", runStatus},
 	{"sync", " [NAME...]", "Make installed skills and their Claude Code links match the catalog", runSync},
-	{"diff", " NAME", "Show local edits to an installed skill", runDiff},
+	{"upgrade", " OWNER/REPO...|--all", "Move locked repositories to the latest upstream commit", runUpgrade},
+	{"diff", " NAME", "Show local edits to a skill, or what upgrading changes", runDiff},
 	{"doctor", "", "Report references between skills that may be broken", runDoctor},
 }
 
@@ -179,8 +180,7 @@ func runStatus(_ context.Context, flags *flag.FlagSet, args []string, _ install.
 
 func runSync(ctx context.Context, flags *flag.FlagSet, args []string, confirm install.Confirm, out io.Writer) error {
 	dir := catalogFlag(flags)
-	dryRun := flags.Bool("dry-run", false, "show what would change, without changing it")
-	force := flags.Bool("force", false, "do not ask before changing the lockfile or installed skills, even if local edits would be lost")
+	options := syncFlags(flags, confirm, out)
 	if err := parse(flags, args); err != nil {
 		return err
 	}
@@ -188,20 +188,59 @@ func runSync(ctx context.Context, flags *flag.FlagSet, args []string, confirm in
 	if err != nil {
 		return err
 	}
-	o := install.Options{Names: flags.Args(), DryRun: *dryRun, Out: out}
-	if !*force {
-		o.Confirm = confirm
-	}
+	o := options()
+	o.Names = flags.Args()
 	return install.Sync(ctx, c, d, o)
+}
+
+func runUpgrade(ctx context.Context, flags *flag.FlagSet, args []string, confirm install.Confirm, out io.Writer) error {
+	dir := catalogFlag(flags)
+	all := flags.Bool("all", false, "upgrade every repository in the catalog")
+	options := syncFlags(flags, confirm, out)
+	if err := parse(flags, args); err != nil {
+		return err
+	}
+	if *all == (flags.NArg() > 0) {
+		return fmt.Errorf("%w: upgrade takes repositories or --all", errUsage)
+	}
+	c, d, err := load(*dir)
+	if err != nil {
+		return err
+	}
+	return install.Upgrade(ctx, c, d, flags.Args(), options())
+}
+
+// syncFlags defines the flags that sync and upgrade share. After parsing, the
+// returned function gives the options that they select.
+func syncFlags(flags *flag.FlagSet, confirm install.Confirm, out io.Writer) func() install.Options {
+	dryRun := flags.Bool("dry-run", false, "show what would change, without changing it")
+	force := flags.Bool("force", false, "do not ask before changing the lockfile or installed skills, even if local edits would be lost")
+	return func() install.Options {
+		o := install.Options{DryRun: *dryRun, Out: out}
+		if !*force {
+			o.Confirm = confirm
+		}
+		return o
+	}
 }
 
 func runDiff(ctx context.Context, flags *flag.FlagSet, args []string, _ install.Confirm, out io.Writer) error {
 	dir := catalogFlag(flags)
+	upstream := flags.Bool("upstream", false, "compare the locked skill with the latest upstream, instead of with the installed one")
 	if err := parse(flags, args); err != nil {
 		return err
 	}
 	if flags.NArg() != 1 {
 		return fmt.Errorf("%w: diff takes one name", errUsage)
+	}
+	if *upstream {
+		c, err := loadCatalog(*dir)
+		if err != nil {
+			return err
+		}
+		text, err := install.UpstreamDiff(ctx, c, flags.Arg(0))
+		fmt.Fprint(out, text)
+		return err
 	}
 	c, d, err := load(*dir)
 	if err != nil {

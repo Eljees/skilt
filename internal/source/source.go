@@ -85,6 +85,13 @@ func listRefs(ctx context.Context, repository string) (map[string]string, error)
 	return refs, nil
 }
 
+// NoPathError reports that a repository has nothing at a path.
+type NoPathError struct{ Repository, Path, Commit string }
+
+func (e NoPathError) Error() string {
+	return fmt.Sprintf("%s has no %q at %s", e.Repository, e.Path, e.Commit)
+}
+
 // Read returns the files under dir at commit.
 func (c *Client) Read(ctx context.Context, repository, commit, dir string) ([]render.File, error) {
 	repo, err := c.fetch(ctx, repository, commit)
@@ -97,7 +104,7 @@ func (c *Client) Read(ctx context.Context, repository, commit, dir string) ([]re
 	}
 	out, err := git.Run(ctx, repo, "rev-parse", "--verify", "--quiet", "--end-of-options", spec)
 	if err != nil {
-		return nil, fmt.Errorf("%s has no %q at %s", repository, dir, commit)
+		return nil, NoPathError{Repository: repository, Path: dir, Commit: commit}
 	}
 	entries, err := list(ctx, repo, strings.TrimSpace(string(out)))
 	if err != nil {

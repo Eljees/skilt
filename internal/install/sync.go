@@ -69,7 +69,44 @@ type plan struct {
 // It shows the whole plan and asks once, and only if the lockfile or a skill
 // would change.
 func Sync(ctx context.Context, c *catalog.Catalog, d *Destination, o Options) error {
-	p, err := planSync(ctx, c, d, o.Names)
+	return syncResolving(ctx, c, d, o, nil)
+}
+
+// Upgrade syncs the skills of repos after resolving their refs again, so it
+// ignores o.Names. No repos means every repository in the catalog.
+func Upgrade(ctx context.Context, c *catalog.Catalog, d *Destination, repos []string, o Options) error {
+	o.Names = nil
+	var upgrade []string // Each chosen repository that is in the catalog, once.
+	for _, name := range c.Names() {
+		repo := c.Skills[name].Repository
+		if len(repos) > 0 && !slices.Contains(repos, repo) {
+			continue
+		}
+		o.Names = append(o.Names, name)
+		if !slices.Contains(upgrade, repo) {
+			upgrade = append(upgrade, repo)
+		}
+	}
+	for _, repo := range repos {
+		if !slices.Contains(upgrade, repo) {
+			return fmt.Errorf("%q is not in the catalog", repo)
+		}
+	}
+	for _, repo := range upgrade {
+		if _, ok := c.Lock[repo]; !ok {
+			return fmt.Errorf("%s is not locked; run skilt sync first", repo)
+		}
+	}
+	// No names would mean everything, removals included.
+	if len(o.Names) == 0 {
+		return nil
+	}
+	return syncResolving(ctx, c, d, o, upgrade)
+}
+
+// syncResolving is Sync, resolving the refs of the upgrade repositories again.
+func syncResolving(ctx context.Context, c *catalog.Catalog, d *Destination, o Options, upgrade []string) error {
+	p, err := planSync(ctx, c, d, o.Names, upgrade)
 	if err != nil {
 		return err
 	}
@@ -94,8 +131,9 @@ func Sync(ctx context.Context, c *catalog.Catalog, d *Destination, o Options) er
 }
 
 // planSync works out what syncing names changes, and writes nothing. Without
-// names it covers the whole catalog, including removals.
-func planSync(ctx context.Context, c *catalog.Catalog, d *Destination, names []string) (plan, error) {
+// names it covers the whole catalog, including removals. It resolves the refs of
+// the upgrade repositories again.
+func planSync(ctx context.Context, c *catalog.Catalog, d *Destination, names, upgrade []string) (plan, error) {
 	var p plan
 	full := len(names) == 0
 	if full {
@@ -109,7 +147,7 @@ func planSync(ctx context.Context, c *catalog.Catalog, d *Destination, names []s
 	client := source.NewClient()
 	defer client.Close()
 
-	lock, names, rendered, err := relock(ctx, client, c, names)
+	lock, names, rendered, err := relock(ctx, client, c, names, upgrade)
 	if err != nil {
 		return p, err
 	}
@@ -136,9 +174,19 @@ func planSync(ctx context.Context, c *catalog.Catalog, d *Destination, names []s
 			}
 		}
 		ch := change{name: name, action: add, condition: condition, files: files, commit: locked.Commit}
+		var old render.Side // What the diff starts from, if there is one.
 		if condition != Missing {
 			ch.action, ch.before = update, render.Digest(before)
-			if ch.diff, err = render.Diff(ctx, render.Side{Label: "installed/" + name, Files: before}, render.Side{Label: "updated/" + name, Files: files}); err != nil {
+			old = render.Side{Label: "installed/" + name, Files: before}
+		} else if was, ok := c.Current(name); ok && was.Digest != locked.Skills[name].Digest {
+			// An upgrade shows what changed even if the skill is not installed.
+			old.Label = "locked/" + name
+			if old.Files, err = renderLocked(ctx, client, c, name); err != nil {
+				return p, fmt.Errorf("%s: %w", name, err)
+			}
+		}
+		if old.Label != "" {
+			if ch.diff, err = render.Diff(ctx, old, render.Side{Label: "updated/" + name, Files: files}); err != nil {
 				return p, fmt.Errorf("%s: %w", name, err)
 			}
 		}
