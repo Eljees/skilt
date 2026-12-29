@@ -2,11 +2,21 @@
 
 skilt (skill + quilt) installs agent skills into `~/.agents/skills`, pinned to exact upstream commits, with your own patches on top.
 
+## Getting started
+
+skilt needs Go and Git. `go install` puts it in `$GOBIN`, or in `$(go env GOPATH)/bin` when that is unset. The directory must be on your `PATH`.
+
 ```sh
-go install ./cmd/skilt
-skilt sync --catalog ./catalog --dry-run
-skilt sync --catalog ./catalog
-skilt status --catalog ./catalog
+go install github.com/victorlacorte/skilt/cmd/skilt@latest
+mkdir -p ~/.config/skilt
+```
+
+Create `~/.config/skilt/catalog.json`, which lists the skills you want, from the example under [Catalog](#catalog). Then preview the changes, apply them and check the result:
+
+```sh
+skilt sync --dry-run
+skilt sync
+skilt status
 ```
 
 Flags come before names, as in `skilt sync --dry-run unslop`. `skilt help` lists the commands and `skilt COMMAND -h` shows the flags of one.
