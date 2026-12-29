@@ -15,21 +15,30 @@ Flags come before names, as in `skilt sync --dry-run unslop`. `skilt help` lists
 
 skilt reads its catalog, lockfile and patches from `$XDG_CONFIG_HOME/skilt`, or `~/.config/skilt` when that variable is unset, empty or relative. `--catalog DIR` overrides it.
 
-`catalog.json` lists the skills and is edited by hand:
+`catalog.json` groups the skills by upstream repository and is edited by hand:
 
 ```json
 {
-  "schemaVersion": 2,
-  "skills": {
-    "unslop": {
-      "repository": "cursor/plugins",
-      "path": "pstack/skills/unslop"
+  "mattpocock/skills": {
+    "skills": {
+      "grilling": "skills/productivity/grilling",
+      "domain-modeling": "skills/engineering/domain-modeling"
     }
+  },
+  "cursor/plugins": {
+    "ref": "main",
+    "skills": { "unslop": "pstack/skills/unslop" }
   }
 }
 ```
 
-`skilt sync` writes `catalog.lock.json` next to it, with the commit, date and content digest of each skill. Commit both. A symlinked lockfile is updated through the link, so you can manage the directory with `stow --no-folding`.
+Each key is a GitHub `owner/repo`. Under `skills`, keys are installed names, which must differ across repositories, and values are paths in the repository. `ref` is optional: a tag, a branch or a 40-character commit.
+
+All skills of a repository come from one commit, which `skilt sync` records in `catalog.lock.json`, next to the catalog, with the content digest of each skill. Commit both files. A symlinked lockfile is updated through the link, so you can manage the directory with `stow --no-folding`.
+
+A new repository is locked to its `ref`, or without one to the HEAD of its default branch. A skill added later comes from the same commit. The commit only moves when you change the `ref`, which locks all the repository's skills again. `skilt sync NAME` then still installs only the named skills, and `status` shows the others as outdated.
+
+A catalog or lockfile with a `schemaVersion` uses an older format and is rejected. Rewrite `catalog.json` as above and delete `catalog.lock.json`, so that `sync` writes a new one.
 
 ## Claude Code
 
@@ -46,7 +55,7 @@ skilt does not create patches. Use Git in a checkout of the upstream repository:
 ```sh
 patches=~/.config/skilt/patches/unslop # in your catalog directory
 git clone https://github.com/cursor/plugins
-git -C plugins checkout COMMIT         # the skill's commit in catalog.lock.json
+git -C plugins checkout COMMIT         # the repository's commit in catalog.lock.json
 cd plugins/pstack/skills/unslop        # the skill's path in catalog.json
 
 # If the skill already has patches, start from their result.
@@ -68,7 +77,7 @@ Without `--directory`, `git apply` run in a subdirectory silently skips the patc
 
 ## Renaming a skill
 
-The key in `catalog.json` is the installed name. If it differs from upstream, skilt rewrites `name:` in `SKILL.md`. Changing the key of an existing entry makes it a new skill: rename its patch directory too, and expect it to be locked again at the latest version.
+The key under `skills` is the installed name. If it differs from upstream, skilt rewrites `name:` in `SKILL.md`. Changing the key of an existing entry makes it a new skill: rename its patch directory too. It comes from the same commit as before.
 
 ## License
 

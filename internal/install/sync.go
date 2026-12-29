@@ -8,7 +8,6 @@ import (
 	"maps"
 	"reflect"
 	"slices"
-	"time"
 
 	"github.com/victorlacorte/skilt/internal/catalog"
 	"github.com/victorlacorte/skilt/internal/render"
@@ -24,7 +23,6 @@ type Options struct {
 	DryRun  bool
 	Confirm Confirm // Nil means yes to everything.
 	Out     io.Writer
-	Now     func() time.Time
 }
 
 type action string
@@ -73,20 +71,15 @@ func Sync(ctx context.Context, c *catalog.Catalog, d *Destination, o Options) er
 	client := source.NewClient()
 	defer client.Close()
 
-	lock := maps.Clone(c.Lock)
+	lock, rendered, err := relock(ctx, client, c, names)
+	if err != nil {
+		return err
+	}
 	var changes []change
 	var adopt, forget, blocked []string
 	for _, name := range names {
-		entry, locked := c.Current(name)
-		var files []render.File
-		if !locked {
-			var err error
-			if entry, files, err = relock(ctx, client, c, name, o.Now()); err != nil {
-				return fmt.Errorf("%s: %w", name, err)
-			}
-			lock[name] = entry
-		}
-		condition, before, err := d.check(name, entry.Digest)
+		locked := lock[c.Skills[name].Repository]
+		condition, before, err := d.check(name, locked.Skills[name].Digest)
 		if err != nil {
 			return fmt.Errorf("%s: %w", name, err)
 		}
@@ -98,12 +91,14 @@ func Sync(ctx context.Context, c *catalog.Catalog, d *Destination, o Options) er
 			blocked = append(blocked, name)
 			continue
 		}
+		files := rendered[name]
+		// relock renders only what it locks. A current skill comes from the lock.
 		if files == nil {
 			if files, err = renderLocked(ctx, client, c, name); err != nil {
 				return fmt.Errorf("%s: %w", name, err)
 			}
 		}
-		ch := change{name: name, action: add, condition: condition, files: files, commit: entry.Commit}
+		ch := change{name: name, action: add, condition: condition, files: files, commit: locked.Commit}
 		if condition != Missing {
 			ch.action, ch.before = update, render.Digest(before)
 			if ch.diff, err = render.Diff(ctx, render.Side{Label: "installed/" + name, Files: before}, render.Side{Label: "updated/" + name, Files: files}); err != nil {
@@ -114,10 +109,12 @@ func Sync(ctx context.Context, c *catalog.Catalog, d *Destination, o Options) er
 	}
 
 	if len(o.Names) == 0 {
-		maps.DeleteFunc(lock, func(name string, _ catalog.Locked) bool {
-			_, ok := c.Skills[name]
-			return !ok
-		})
+		for repo, r := range lock {
+			maps.DeleteFunc(r.Skills, func(name string, _ catalog.LockedSkill) bool { return c.Skills[name].Repository != repo })
+			if len(r.Skills) == 0 {
+				delete(lock, repo)
+			}
+		}
 		for _, name := range slices.Sorted(maps.Keys(d.state.Skills)) {
 			if _, ok := c.Skills[name]; ok {
 				continue
@@ -183,7 +180,8 @@ func Sync(ctx context.Context, c *catalog.Catalog, d *Destination, o Options) er
 		}
 	}
 	for _, name := range adopt {
-		if err := d.record(name, installed{lock[name].Commit, lock[name].Digest}); err != nil {
+		locked := lock[c.Skills[name].Repository]
+		if err := d.record(name, installed{locked.Commit, locked.Skills[name].Digest}); err != nil {
 			return err
 		}
 	}
@@ -247,9 +245,6 @@ func List(c *catalog.Catalog, d *Destination) ([]Status, error) {
 	var list []Status
 	for _, name := range c.Names() {
 		entry, locked := c.Current(name)
-		if !locked {
-			entry = catalog.Locked{}
-		}
 		condition, _, err := d.check(name, entry.Digest)
 		if err != nil {
 			return nil, fmt.Errorf("%s: %w", name, err)

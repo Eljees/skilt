@@ -14,7 +14,6 @@ import (
 	"slices"
 	"strings"
 	"text/tabwriter"
-	"time"
 
 	"github.com/victorlacorte/skilt/internal/catalog"
 	"github.com/victorlacorte/skilt/internal/install"
@@ -179,7 +178,7 @@ func runSync(ctx context.Context, flags *flag.FlagSet, args []string, confirm in
 	if err != nil {
 		return err
 	}
-	o := install.Options{Names: flags.Args(), DryRun: *dryRun, Out: out, Now: time.Now}
+	o := install.Options{Names: flags.Args(), DryRun: *dryRun, Out: out}
 	if !*force {
 		o.Confirm = confirm
 	}

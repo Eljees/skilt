@@ -2,12 +2,11 @@
 package catalog
 
 import (
-	"bytes"
 	"crypto/sha256"
 	"encoding/json"
+	jsonv2 "encoding/json/v2"
 	"errors"
 	"fmt"
-	"io"
 	"io/fs"
 	"maps"
 	"os"
@@ -16,15 +15,13 @@ import (
 	"regexp"
 	"slices"
 	"strings"
-	"time"
 )
 
 const (
-	catalogFile    = "catalog.json"
-	lockFile       = "catalog.lock.json"
-	patchDir       = "patches"
-	catalogVersion = 2
-	lockVersion    = 1
+	catalogFile = "catalog.json"
+	lockFile    = "catalog.lock.json"
+	patchDir    = "patches"
+	readme      = "https://github.com/victorlacorte/skilt#readme"
 )
 
 var (
@@ -38,9 +35,15 @@ var (
 
 // Source says where a skill comes from.
 type Source struct {
-	Repository string `json:"repository"`
-	Path       string `json:"path"`
-	Ref        string `json:"ref,omitempty"`
+	Repository string
+	Path       string
+	Ref        string // Of the repository.
+}
+
+// repository is an entry of the catalog file.
+type repository struct {
+	Ref    string            `json:"ref,omitempty"`
+	Skills map[string]string `json:"skills"` // Installed name to upstream path.
 }
 
 // Patch is a local change on top of a skill, in `git apply` format.
@@ -49,87 +52,137 @@ type Patch struct {
 	Data []byte
 }
 
-// LockedPatch identifies the exact patch used for a Locked.
+// LockedPatch identifies the exact patch used for a LockedSkill.
 type LockedPatch struct {
 	Name   string `json:"name"`
 	SHA256 string `json:"sha256"`
 }
 
-// Locked is a Source resolved to an exact commit and rendered content.
-type Locked struct {
-	Source
-	ResolvedRef string        `json:"resolvedRef,omitempty"`
-	Commit      string        `json:"commit"`
-	Tree        string        `json:"tree"` // Upstream content, before patches.
-	LockedAt    time.Time     `json:"lockedAt"`
-	Patches     []LockedPatch `json:"patches,omitempty"`
-	Digest      string        `json:"digest"` // Installed content, after patches.
+// Lock is the lockfile. It maps each repository to the one commit that all of
+// its skills come from.
+type Lock map[string]LockedRepository
+
+// LockedRepository is a repository's ref resolved to a commit.
+type LockedRepository struct {
+	Ref         string                 `json:"ref,omitempty"`
+	ResolvedRef string                 `json:"resolvedRef,omitempty"`
+	Commit      string                 `json:"commit"`
+	Skills      map[string]LockedSkill `json:"skills"`
 }
 
-type file[T any] struct {
-	SchemaVersion int          `json:"schemaVersion"`
-	Skills        map[string]T `json:"skills"`
+// LockedSkill is a skill's path, patches and digest at its repository's commit.
+type LockedSkill struct {
+	Path    string        `json:"path"`
+	Patches []LockedPatch `json:"patches,omitempty"`
+	Digest  string        `json:"digest"` // Installed content, after patches.
+}
+
+// Locked is what the lockfile says about one skill, with its repository's commit.
+type Locked struct {
+	Commit string
+	LockedSkill
+}
+
+// Clone returns a copy that can be changed without changing l.
+func (l Lock) Clone() Lock {
+	clone := maps.Clone(l)
+	for repo, r := range clone {
+		r.Skills = maps.Clone(r.Skills)
+		clone[repo] = r
+	}
+	return clone
 }
 
 // Catalog is a catalog directory loaded into memory.
 type Catalog struct {
 	Dir     string
-	Skills  map[string]Source
+	Skills  map[string]Source  // By installed name.
 	Patches map[string][]Patch // In the order they apply.
-	Lock    map[string]Locked
+	Lock    Lock
 }
 
 // Load reads and validates the catalog and, if present, its lockfile.
 func Load(dir string) (*Catalog, error) {
-	var c file[Source]
 	catalogPath := filepath.Join(dir, catalogFile)
-	err := ReadJSON(catalogPath, &c)
+	repos, err := readRepositories[repository](catalogPath)
 	if errors.Is(err, fs.ErrNotExist) {
-		return nil, fmt.Errorf("no catalog at %s; see https://github.com/victorlacorte/skilt#readme", catalogPath)
+		return nil, fmt.Errorf("no catalog at %s; see %s", catalogPath, readme)
 	}
 	if err != nil {
 		return nil, err
 	}
-	if c.SchemaVersion != catalogVersion {
-		return nil, fmt.Errorf("%s: unsupported schemaVersion %d (want %d)", catalogPath, c.SchemaVersion, catalogVersion)
-	}
-	// A missing key must not look like an empty catalog: sync would then offer
-	// to remove every installed skill.
-	if c.Skills == nil {
-		return nil, fmt.Errorf("%s: missing \"skills\"", catalogPath)
-	}
-	for _, name := range slices.Sorted(maps.Keys(c.Skills)) {
-		if !ValidName(name) {
-			return nil, fmt.Errorf("%s: invalid skill name %q", catalogPath, name)
+	skills := map[string]Source{}
+	for _, repo := range slices.Sorted(maps.Keys(repos)) {
+		r := repos[repo]
+		// A missing key must not look like a repository without skills: sync
+		// would then offer to remove its installed skills.
+		if r.Skills == nil {
+			return nil, fmt.Errorf("%s: %s: missing \"skills\"", catalogPath, repo)
 		}
-		if err := c.Skills[name].validate(); err != nil {
-			return nil, fmt.Errorf("%s: %s: %w", catalogPath, name, err)
+		for _, name := range slices.Sorted(maps.Keys(r.Skills)) {
+			if !ValidName(name) {
+				return nil, fmt.Errorf("%s: invalid skill name %q", catalogPath, name)
+			}
+			if other, ok := skills[name]; ok {
+				return nil, fmt.Errorf("%s: %s is listed under both %s and %s", catalogPath, name, other.Repository, repo)
+			}
+			s := Source{Repository: repo, Path: r.Skills[name], Ref: r.Ref}
+			if err := s.validate(); err != nil {
+				return nil, fmt.Errorf("%s: %s: %w", catalogPath, name, err)
+			}
+			skills[name] = s
 		}
 	}
-	patches, err := loadPatches(filepath.Join(dir, patchDir), c.Skills)
+	patches, err := loadPatches(filepath.Join(dir, patchDir), skills)
 	if err != nil {
 		return nil, err
 	}
+	lock, err := loadLock(filepath.Join(dir, lockFile))
+	if err != nil {
+		return nil, err
+	}
+	return &Catalog{Dir: dir, Skills: skills, Patches: patches, Lock: lock}, nil
+}
 
-	var l file[Locked]
-	lockPath := filepath.Join(dir, lockFile)
-	err = ReadJSON(lockPath, &l)
-	switch {
-	case errors.Is(err, fs.ErrNotExist):
-		l.Skills = map[string]Locked{}
-	case err != nil:
-		return nil, err
-	case l.SchemaVersion != lockVersion:
-		return nil, fmt.Errorf("%s: unsupported schemaVersion %d (want %d)", lockPath, l.SchemaVersion, lockVersion)
-	case l.Skills == nil:
-		return nil, fmt.Errorf("%s: missing \"skills\"", lockPath)
+func loadLock(name string) (Lock, error) {
+	lock, err := readRepositories[LockedRepository](name)
+	if errors.Is(err, fs.ErrNotExist) {
+		return Lock{}, nil
 	}
-	for name, e := range l.Skills {
-		if !oidPattern.MatchString(e.Commit) || !oidPattern.MatchString(e.Tree) || !digestPattern.MatchString(e.Digest) {
-			return nil, fmt.Errorf("%s: %s: invalid commit, tree or digest", lockPath, name)
+	if err != nil {
+		return nil, err
+	}
+	for repo, r := range lock {
+		if !oidPattern.MatchString(r.Commit) || r.Skills == nil {
+			return nil, fmt.Errorf("%s: %s: invalid commit or missing \"skills\"", name, repo)
+		}
+		for skill, s := range r.Skills {
+			if !digestPattern.MatchString(s.Digest) {
+				return nil, fmt.Errorf("%s: %s: invalid digest", name, skill)
+			}
 		}
 	}
-	return &Catalog{Dir: dir, Skills: c.Skills, Patches: patches, Lock: l.Skills}, nil
+	return lock, nil
+}
+
+// readRepositories reads a file that maps repositories to T.
+func readRepositories[T any](name string) (map[string]T, error) {
+	var keys map[string]json.RawMessage
+	if err := ReadJSON(name, &keys); err != nil {
+		return nil, err
+	}
+	// Earlier formats had a version and listed the skills at the top level.
+	if _, ok := keys["schemaVersion"]; ok {
+		return nil, fmt.Errorf("%s: the file format changed; see %s", name, readme)
+	}
+	if keys == nil {
+		return nil, fmt.Errorf("%s: want a JSON object", name)
+	}
+	var repos map[string]T
+	if err := ReadJSON(name, &repos); err != nil {
+		return nil, err
+	}
+	return repos, nil
 }
 
 // loadPatches rejects anything it does not recognize: a misnamed patch that was
@@ -183,17 +236,25 @@ func loadPatches(root string, skills map[string]Source) (map[string][]Patch, err
 // Names returns the catalog's skill names in order.
 func (c *Catalog) Names() []string { return slices.Sorted(maps.Keys(c.Skills)) }
 
-// Pinned returns the lock entry for name if it still has the catalog's source.
-// Its commit is then still wanted, even if the patches changed.
+// Pinned returns what the lockfile says about name if it still has the
+// catalog's source. Its commit is then still wanted, even if the patches changed.
 func (c *Catalog) Pinned(name string) (Locked, bool) {
-	l, ok := c.Lock[name]
-	return l, ok && l.Source == c.Skills[name]
+	s := c.Skills[name]
+	r := c.Lock[s.Repository]
+	l, ok := r.Skills[name]
+	if !ok || r.Ref != s.Ref || l.Path != s.Path {
+		return Locked{}, false
+	}
+	return Locked{Commit: r.Commit, LockedSkill: l}, true
 }
 
 // Current is like Pinned, but also requires the same patches.
 func (c *Catalog) Current(name string) (Locked, bool) {
 	l, ok := c.Pinned(name)
-	return l, ok && slices.Equal(l.Patches, c.LockPatches(name))
+	if !ok || !slices.Equal(l.Patches, c.LockPatches(name)) {
+		return Locked{}, false
+	}
+	return l, true
 }
 
 // LockPatches returns the lockfile form of the catalog's patches for name.
@@ -206,7 +267,7 @@ func (c *Catalog) LockPatches(name string) []LockedPatch {
 }
 
 // SaveLock replaces the lockfile, or its target if the lockfile is a symlink.
-func (c *Catalog) SaveLock(lock map[string]Locked) error {
+func (c *Catalog) SaveLock(lock Lock) error {
 	lockPath := filepath.Join(c.Dir, lockFile)
 	target := lockPath
 	// Write through a link, such as one made by stow, instead of replacing it.
@@ -215,7 +276,7 @@ func (c *Catalog) SaveLock(lock map[string]Locked) error {
 			return fmt.Errorf("%s: %w", lockPath, err)
 		}
 	}
-	if err := WriteJSON(target, file[Locked]{lockVersion, lock}); err != nil {
+	if err := WriteJSON(target, lock); err != nil {
 		return err
 	}
 	c.Lock = lock
@@ -238,19 +299,15 @@ func (s Source) validate() error {
 	return nil
 }
 
-// ReadJSON decodes exactly one JSON value and rejects unknown fields.
+// ReadJSON decodes exactly one JSON value. It rejects unknown and duplicate
+// members, so that nothing in a hand-edited file is silently ignored.
 func ReadJSON(name string, v any) error {
 	data, err := os.ReadFile(name)
 	if err != nil {
 		return err
 	}
-	dec := json.NewDecoder(bytes.NewReader(data))
-	dec.DisallowUnknownFields()
-	if err := dec.Decode(v); err != nil {
+	if err := jsonv2.Unmarshal(data, v, jsonv2.RejectUnknownMembers(true)); err != nil {
 		return fmt.Errorf("%s: %w", name, err)
-	}
-	if _, err := dec.Token(); err != io.EOF {
-		return fmt.Errorf("%s: unexpected data after the JSON value", name)
 	}
 	return nil
 }

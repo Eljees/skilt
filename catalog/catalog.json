@@ -1,30 +1,21 @@
 {
-  "schemaVersion": 2,
-  "skills": {
-    "code-review": {
-      "repository": "mattpocock/skills",
-      "path": "skills/engineering/code-review"
-    },
-    "domain-modeling": {
-      "repository": "mattpocock/skills",
-      "path": "skills/engineering/domain-modeling"
-    },
-    "gh-stack": {
-      "repository": "github/gh-stack",
-      "path": "skills/gh-stack"
-    },
-    "grill-with-docs": {
-      "repository": "mattpocock/skills",
-      "path": "skills/engineering/grill-with-docs"
-    },
-    "grilling": {
-      "repository": "mattpocock/skills",
-      "path": "skills/productivity/grilling"
-    },
-    "unslop": {
-      "repository": "cursor/plugins",
-      "path": "pstack/skills/unslop",
-      "ref": "main"
+  "cursor/plugins": {
+    "ref": "main",
+    "skills": {
+      "unslop": "pstack/skills/unslop"
+    }
+  },
+  "github/gh-stack": {
+    "skills": {
+      "gh-stack": "skills/gh-stack"
+    }
+  },
+  "mattpocock/skills": {
+    "skills": {
+      "code-review": "skills/engineering/code-review",
+      "domain-modeling": "skills/engineering/domain-modeling",
+      "grill-with-docs": "skills/engineering/grill-with-docs",
+      "grilling": "skills/productivity/grilling"
     }
   }
 }

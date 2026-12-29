@@ -7,7 +7,6 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
-	"slices"
 	"strconv"
 	"strings"
 
@@ -15,20 +14,16 @@ import (
 	"github.com/victorlacorte/skilt/internal/render"
 )
 
-var (
-	fullCommit = regexp.MustCompile(`^[0-9a-f]{40}$`)
-	stableTag  = regexp.MustCompile(`^refs/tags/v?(\d+)\.(\d+)\.(\d+)$`)
-)
+var fullCommit = regexp.MustCompile(`^[0-9a-f]{40}$`)
 
 // Client fetches repositories into a temporary directory. Close removes it.
 type Client struct {
 	tmp   string
 	repos map[string]string
-	refs  map[string]map[string]string
 }
 
 func NewClient() *Client {
-	return &Client{repos: map[string]string{}, refs: map[string]map[string]string{}}
+	return &Client{repos: map[string]string{}}
 }
 
 func (c *Client) Close() error {
@@ -40,23 +35,19 @@ func (c *Client) Close() error {
 
 func remoteURL(repository string) string { return "https://github.com/" + repository + ".git" }
 
-// Resolve turns ref into a commit. An empty ref means the highest stable
-// version tag, or the default branch if there is none. The returned name is
-// empty when ref is already a commit.
+// Resolve turns ref into a commit. An empty ref means the HEAD of the default
+// branch. The returned name is empty when ref is already a commit.
 func (c *Client) Resolve(ctx context.Context, repository, ref string) (name, commit string, err error) {
 	if fullCommit.MatchString(ref) {
 		return "", ref, nil
 	}
-	refs, err := c.listRefs(ctx, repository)
+	refs, err := listRefs(ctx, repository)
 	if err != nil {
 		return "", "", err
 	}
 	if ref == "" {
-		if name := highestStable(refs); name != "" {
-			return name, refs[name], nil
-		}
 		if refs["HEAD"] == "" {
-			return "", "", fmt.Errorf("%s has no version tags and no default branch", repository)
+			return "", "", fmt.Errorf("%s has no default branch", repository)
 		}
 		return "HEAD", refs["HEAD"], nil
 	}
@@ -76,10 +67,7 @@ func (c *Client) Resolve(ctx context.Context, repository, ref string) (name, com
 }
 
 // listRefs maps ref names to commits, following annotated tags.
-func (c *Client) listRefs(ctx context.Context, repository string) (map[string]string, error) {
-	if refs, ok := c.refs[repository]; ok {
-		return refs, nil
-	}
+func listRefs(ctx context.Context, repository string) (map[string]string, error) {
 	out, err := git.Run(ctx, "", "ls-remote", remoteURL(repository), "HEAD", "refs/heads/*", "refs/tags/*")
 	if err != nil {
 		return nil, err
@@ -93,41 +81,14 @@ func (c *Client) listRefs(ctx context.Context, repository string) (map[string]st
 		// Git lists the peeled "^{}" line right after its tag, so it wins.
 		refs[strings.TrimSuffix(name, "^{}")] = oid
 	}
-	c.refs[repository] = refs
 	return refs, nil
 }
 
-func highestStable(refs map[string]string) string {
-	var best string
-	var bestVersion []int
-	for name := range refs {
-		m := stableTag.FindStringSubmatch(name)
-		if m == nil {
-			continue
-		}
-		version := make([]int, 3)
-		valid := true
-		for i := range version {
-			n, err := strconv.Atoi(m[i+1])
-			valid = valid && err == nil
-			version[i] = n
-		}
-		if !valid {
-			continue
-		}
-		// Break ties such as v1.0.0 and 1.0.0 by name to stay deterministic.
-		if d := slices.Compare(version, bestVersion); best == "" || d > 0 || (d == 0 && name > best) {
-			best, bestVersion = name, version
-		}
-	}
-	return best
-}
-
-// Read returns the files under dir at commit, and dir's Git tree hash.
-func (c *Client) Read(ctx context.Context, repository, commit, dir string) (tree string, files []render.File, err error) {
+// Read returns the files under dir at commit.
+func (c *Client) Read(ctx context.Context, repository, commit, dir string) ([]render.File, error) {
 	repo, err := c.fetch(ctx, repository, commit)
 	if err != nil {
-		return "", nil, err
+		return nil, err
 	}
 	spec := commit + "^{tree}"
 	if dir != "." {
@@ -135,18 +96,18 @@ func (c *Client) Read(ctx context.Context, repository, commit, dir string) (tree
 	}
 	out, err := git.Run(ctx, repo, "rev-parse", "--verify", "--quiet", "--end-of-options", spec)
 	if err != nil {
-		return "", nil, fmt.Errorf("%s has no %q at %s", repository, dir, commit)
+		return nil, fmt.Errorf("%s has no %q at %s", repository, dir, commit)
 	}
-	tree = strings.TrimSpace(string(out))
-	out, err = git.Run(ctx, repo, "ls-tree", "-r", "-z", tree)
+	out, err = git.Run(ctx, repo, "ls-tree", "-r", "-z", strings.TrimSpace(string(out)))
 	if err != nil {
-		return "", nil, fmt.Errorf("%s: %q is not a directory: %w", repository, dir, err)
+		return nil, fmt.Errorf("%s: %q is not a directory: %w", repository, dir, err)
 	}
+	var files []render.File
 	for entry := range strings.SplitSeq(strings.TrimSuffix(string(out), "\x00"), "\x00") {
 		meta, name, ok := strings.Cut(entry, "\t")
 		fields := strings.Fields(meta)
 		if !ok || len(fields) != 3 {
-			return "", nil, fmt.Errorf("unexpected git ls-tree output %q", entry)
+			return nil, fmt.Errorf("unexpected git ls-tree output %q", entry)
 		}
 		f := render.File{Path: name}
 		switch fields[0] {
@@ -155,14 +116,14 @@ func (c *Client) Read(ctx context.Context, repository, commit, dir string) (tree
 		case "100755":
 			f.Kind = render.Executable
 		default:
-			return "", nil, fmt.Errorf("%s: %q is a symlink or submodule, which is not supported", repository, name)
+			return nil, fmt.Errorf("%s: %q is a symlink or submodule, which is not supported", repository, name)
 		}
 		if f.Data, err = git.Run(ctx, repo, "cat-file", "blob", fields[2]); err != nil {
-			return "", nil, err
+			return nil, err
 		}
 		files = append(files, f)
 	}
-	return tree, files, nil
+	return files, nil
 }
 
 func (c *Client) fetch(ctx context.Context, repository, commit string) (string, error) {
