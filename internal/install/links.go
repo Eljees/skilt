@@ -7,7 +7,6 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
-	"slices"
 )
 
 // linkPlan is what has to change in ~/.claude/skills. Claude Code reads that
@@ -32,9 +31,9 @@ func (p linkPlan) print(out io.Writer) {
 	}
 }
 
-// planLinks works out the links for names as they will be once adopt is recorded
-// and changes are applied. prune also drops links to skills that are then gone.
-func (d *Destination) planLinks(names, adopt []string, changes []change, prune bool) (linkPlan, error) {
+// planLinks works out the links for names as they will be once changes are
+// applied. prune also drops links to skills that are then gone.
+func (d *Destination) planLinks(names []string, changes []change, prune bool) (linkPlan, error) {
 	var p linkPlan
 	bad, err := notRealDir(d.claude)
 	if err != nil {
@@ -77,10 +76,6 @@ func (d *Destination) planLinks(names, adopt []string, changes []change, prune b
 	}
 
 	for _, name := range names {
-		_, managed := d.state.Skills[name]
-		if !managed && planned[name] == "" && !slices.Contains(adopt, name) {
-			continue
-		}
 		info, err := os.Lstat(d.path(name))
 		if err != nil && !errors.Is(err, fs.ErrNotExist) {
 			return p, err

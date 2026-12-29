@@ -46,13 +46,23 @@ Each key is a GitHub `owner/repo`. Under `skills`, keys are installed names, whi
 
 All skills of a repository come from one commit, which `skilt sync` records in `catalog.lock.json`, next to the catalog, with the content digest of each skill. Commit both files. A symlinked lockfile is updated through the link, so you can manage the directory with `stow --no-folding`.
 
-A new repository is locked to its `ref`, or without one to the HEAD of its default branch. A skill added later comes from the same commit. The commit only moves when you change the `ref`, which locks all the repository's skills again. `skilt sync NAME` then still installs only the named skills, and `status` shows the others as outdated.
+A new repository is locked to its `ref`, or without one to the HEAD of its default branch. A skill added later comes from the same commit. The commit only moves when you change the `ref`, which locks all the repository's skills again. When it moves, `skilt sync NAME` syncs all of that repository's skills, named or not, so that they stay on one commit.
 
 A catalog or lockfile with a `schemaVersion` uses an older format and is rejected. Rewrite `catalog.json` as above and delete `catalog.lock.json`, so that `sync` writes a new one.
 
+## Sync
+
+`skilt sync` shows its whole plan: the commits it locks, the skills it installs, updates and removes, the diffs of updates, and the links it changes. It says which updates and removals lose local edits, and which directories it would replace that it did not install.
+
+Then it asks once. Unless you answer yes, it writes nothing. There is no question when neither the lockfile nor an installed skill would change, for example when only a link is missing.
+
+Without a terminal, a `sync` that would ask fails without writing, so scripts need `--force`, which skips the question. `--dry-run` shows the plan and stops. If you edit a skill while the question is open, `sync` stops before writing anything.
+
+A skill blocked by a symlink or a file is not part of the plan: `sync` reports it, carries out the rest and exits with an error.
+
 ## Claude Code
 
-Claude Code reads `~/.claude/skills`, not `~/.agents/skills`, so `skilt sync` links each skill it installs: `~/.claude/skills/<name>` points to `../../.agents/skills/<name>`. It restores missing links, removes links into `~/.agents/skills` whose skill is gone, and creates `~/.claude/skills` if needed. With names, it only adds the links of those skills.
+Claude Code reads `~/.claude/skills`, not `~/.agents/skills`, so `skilt sync` links each skill it installs: `~/.claude/skills/<name>` points to `../../.agents/skills/<name>`. It restores missing links, removes links into `~/.agents/skills` whose skill is gone, and creates `~/.claude/skills` if needed. With names, it only adds the links of the skills it syncs.
 
 A file, a directory or a link to somewhere else with a skill's name is reported and left alone. If `~/.claude` or `~/.claude/skills` is a symlink, skilt reports it and changes no links.
 

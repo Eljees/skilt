@@ -11,6 +11,7 @@ import (
 	"testing"
 
 	"github.com/victorlacorte/skilt/internal/catalog"
+	"github.com/victorlacorte/skilt/internal/render"
 )
 
 // TestMain lets a test run main, as the command, in a process of its own.
@@ -187,7 +188,7 @@ func TestSyncLocksDefaultBranch(t *testing.T) {
 	want := e.release("unreleased", "") // Newer than the only tag.
 
 	contains(t, e.ok("", "status"), "not locked")
-	e.ok("", "sync")
+	e.ok("y\n", "sync")
 	contains(t, e.read(e.skill()), "unreleased")
 	repo := e.locked()["acme/skills"]
 	if repo.Ref != "" || repo.ResolvedRef != "HEAD" || repo.Commit != want || repo.Skills["review"].Path != "skills/review" {
@@ -228,7 +229,7 @@ func TestSyncLocksRef(t *testing.T) {
 
 func TestSyncAddsSkillsAtTheLockedCommit(t *testing.T) {
 	e := newEnv(t)
-	e.ok("", "sync")
+	e.ok("y\n", "sync")
 	first := e.git("rev-parse", "HEAD")
 	e.write(filepath.Join(e.upstream, "skills/other/SKILL.md"), "---\nname: other\n---\n")
 	e.release("two", "")
@@ -241,7 +242,7 @@ func TestSyncAddsSkillsAtTheLockedCommit(t *testing.T) {
 	}
 
 	e.setCatalog(acme("", review+`, "again": "skills/review"`))
-	e.ok("", "sync")
+	e.ok("y\n", "sync")
 	contains(t, e.read(e.installed("again")), "one")
 	if got := e.locked()["acme/skills"]; got.Commit != first || len(got.Skills) != 2 {
 		t.Fatalf("got lock %+v", got)
@@ -266,14 +267,21 @@ func TestSyncRelocksWholeRepository(t *testing.T) {
 	other := `, "acme/other": {"skills": {"third": "skills/review"}}`
 	both := review + `, "again": "skills/review"`
 	e.setCatalog(acme("", both) + other)
-	e.ok("", "sync")
+	// A repository locked for the first time installs only the named skills.
+	e.ok("y\n", "sync", "review")
+	if _, err := os.Stat(e.installed("again")); !os.IsNotExist(err) {
+		t.Fatalf("installed a skill that was not named: %v", err)
+	}
+	e.ok("y\n", "sync")
 	second := e.release("two", "")
 
+	// A commit that moves takes all of the repository's skills with it.
 	e.setCatalog(acme("main", both) + other)
-	e.ok("y\n", "sync", "review")
+	out := e.ok("y\n", "sync", "review")
+	asksOnce(t, out)
+	contains(t, out, "update again\nupdate review\n")
 	contains(t, e.read(e.skill()), "two")
-	contains(t, e.read(e.installed("again")), "one")
-	contains(t, e.ok("", "status"), "outdated")
+	contains(t, e.read(e.installed("again")), "two")
 	lock := e.locked()
 	if got := lock["acme/skills"]; got.Commit != second || len(got.Skills) != 2 {
 		t.Fatalf("got lock %+v", got)
@@ -281,9 +289,6 @@ func TestSyncRelocksWholeRepository(t *testing.T) {
 	if got := lock["acme/other"].Commit; got != first {
 		t.Fatalf("acme/other moved to %s", got)
 	}
-
-	e.ok("y\n", "sync")
-	contains(t, e.read(e.installed("again")), "two")
 }
 
 func TestOldFormatIsRejected(t *testing.T) {
@@ -315,13 +320,13 @@ func TestOldFormatIsRejected(t *testing.T) {
 
 func TestSyncReinstallsLockedCommit(t *testing.T) {
 	e := newEnv(t)
-	e.ok("", "sync")
+	e.ok("y\n", "sync")
 	e.release("two", "v2.0.0")
 	if err := os.RemoveAll(filepath.Dir(e.skill())); err != nil {
 		t.Fatal(err)
 	}
 	contains(t, e.ok("", "status"), "missing")
-	e.ok("", "sync")
+	e.ok("y\n", "sync")
 	contains(t, e.read(e.skill()), "one")
 }
 
@@ -354,7 +359,7 @@ func TestSyncWritesThroughSymlinkedLock(t *testing.T) {
 			t.Fatalf("the link was replaced: %q %v", got, err)
 		}
 	}
-	e.ok("", "sync")
+	e.ok("y\n", "sync")
 	linked()
 	contains(t, e.read(target), `"acme/skills"`)
 
@@ -362,13 +367,13 @@ func TestSyncWritesThroughSymlinkedLock(t *testing.T) {
 	if err := os.Remove(target); err != nil {
 		t.Fatal(err)
 	}
-	e.fails(e.lock()+": ", "", "sync")
+	e.fails(e.lock()+": ", "y\n", "sync")
 	linked()
 }
 
 func TestSyncRejectsLockMismatch(t *testing.T) {
 	e := newEnv(t)
-	e.ok("", "sync")
+	e.ok("y\n", "sync")
 	other := e.release("two", "")
 	first := e.git("rev-parse", "v1.0.0^{commit}")
 	e.write(e.lock(), strings.ReplaceAll(e.read(e.lock()), first, other))
@@ -378,7 +383,7 @@ func TestSyncRejectsLockMismatch(t *testing.T) {
 
 func TestSyncAsksBeforeUpdating(t *testing.T) {
 	e := newEnv(t)
-	e.ok("", "sync")
+	e.ok("y\n", "sync")
 	e.release("two", "v2.0.0")
 	e.setCatalog(acme("main", review))
 	lock := e.read(e.lock())
@@ -409,7 +414,7 @@ func TestSyncAsksBeforeUpdating(t *testing.T) {
 
 func TestSyncProtectsLocalEdits(t *testing.T) {
 	e := newEnv(t)
-	e.ok("", "sync")
+	e.ok("y\n", "sync")
 	e.write(e.skill(), "mine\n")
 	contains(t, e.ok("", "status"), "modified")
 	e.fails("needs confirmation", "", "sync")
@@ -421,18 +426,27 @@ func TestSyncProtectsLocalEdits(t *testing.T) {
 
 func TestSyncDetectsEditsMadeDuringPrompt(t *testing.T) {
 	e := newEnv(t)
-	e.ok("", "sync")
-	e.write(e.skill(), "first edit\n")
+	both := review + `, "again": "skills/review"`
+	e.setCatalog(acme("", both))
+	e.ok("y\n", "sync")
+	e.release("two", "v2.0.0")
+	e.setCatalog(acme("main", both))
+	lock := e.read(e.lock())
+
 	var out bytes.Buffer
 	in := readerFunc(func(p []byte) (int, error) {
-		e.write(e.skill(), "second edit\n")
+		e.write(e.skill(), "edited\n")
 		return copy(p, "y\n"), nil
 	})
 	err := run(context.Background(), []string{"sync"}, in, true, &out)
-	if err == nil || !strings.Contains(err.Error(), "changed while skilt was running") {
+	if err == nil || !strings.Contains(err.Error(), "nothing was changed: review: changed while skilt was running") {
 		t.Fatalf("got %v", err)
 	}
-	contains(t, e.read(e.skill()), "second edit")
+	contains(t, e.read(e.skill()), "edited")
+	contains(t, e.read(e.installed("again")), "one") // It comes first in the plan.
+	if e.read(e.lock()) != lock {
+		t.Fatal("the lock changed")
+	}
 }
 
 type readerFunc func([]byte) (int, error)
@@ -453,7 +467,7 @@ func TestSyncUnmanagedDirectory(t *testing.T) {
 
 func TestSyncRemovesDroppedSkills(t *testing.T) {
 	e := newEnv(t)
-	e.ok("", "sync")
+	e.ok("y\n", "sync")
 	other := filepath.Join(e.home, ".agents/skills/other/SKILL.md")
 	e.write(other, "not skilt's\n")
 	e.setCatalog("")
@@ -461,7 +475,7 @@ func TestSyncRemovesDroppedSkills(t *testing.T) {
 	e.fails("needs confirmation", "", "sync")
 	e.ok("n\n", "sync")
 	e.read(e.skill())
-	e.ok("y\n", "sync")
+	contains(t, e.ok("y\n", "sync"), "unlock acme/skills\nremove review\n")
 	if _, err := os.Stat(filepath.Dir(e.skill())); !os.IsNotExist(err) {
 		t.Fatalf("still installed: %v", err)
 	}
@@ -510,6 +524,110 @@ func TestSyncRejectsUnsafeUpstream(t *testing.T) {
 	e.fails("symlink", "", "sync")
 	if _, err := os.Stat(e.lock()); !os.IsNotExist(err) {
 		t.Fatal("a failed sync wrote the lock")
+	}
+}
+
+// snapshot identifies every file and link in the home and catalog directories.
+func (e *env) snapshot() string {
+	e.t.Helper()
+	var digests string
+	for _, dir := range []string{e.home, e.catalog} {
+		files, err := render.Read(dir)
+		if err != nil {
+			e.t.Fatal(err)
+		}
+		digests += render.Digest(files)
+	}
+	return digests
+}
+
+func asksOnce(t *testing.T, out string) {
+	t.Helper()
+	if strings.Count(out, "[y/N]") != 1 {
+		t.Fatalf("want one question, got %q", out)
+	}
+}
+
+func TestSyncShowsOnePlanAndAsksOnce(t *testing.T) {
+	e := newEnv(t)
+	both := review + `, "again": "skills/review"`
+	e.setCatalog(acme("", both+`, "gone": "skills/review"`))
+	first := e.git("rev-parse", "HEAD")
+
+	// A first install is asked about too.
+	before := e.snapshot()
+	out := e.ok("n\n", "sync")
+	asksOnce(t, out)
+	contains(t, out, "Nothing was changed.")
+	if e.snapshot() != before {
+		t.Fatal("declining wrote something")
+	}
+	contains(t, e.ok("y\n", "sync"), "lock acme/skills at "+first[:12]+" (HEAD)\ninstall again\ninstall gone\ninstall review\n")
+
+	second := e.release("two", "")
+	e.setCatalog(acme("main", both+`, "mine": "skills/review", "new": "skills/review"`))
+	e.write(e.skill(), "edited\n")
+	e.write(e.installed("mine"), "by hand\n")
+	plan := "lock acme/skills at " + second[:12] + " (refs/heads/main), was at " + first[:12] + "\n" +
+		"update again\n" +
+		"update mine (replaces a directory skilt did not install)\n" +
+		"install new\n" +
+		"update review (discards local edits)\n" +
+		"remove gone\n" +
+		"unlink gone\nlink mine\nlink new\n"
+
+	before = e.snapshot()
+	out = e.ok("y\n", "sync", "--dry-run")
+	contains(t, out, plan)
+	if strings.Contains(out, "[y/N]") {
+		t.Fatalf("a dry run asked: %q", out)
+	}
+	e.fails("needs confirmation", "", "sync")
+	out = e.ok("n\n", "sync")
+	asksOnce(t, out)
+	contains(t, out, "-one\n+two")
+	contains(t, out, plan+"Apply these changes? [y/N] Nothing was changed.\n")
+	if e.snapshot() != before {
+		t.Fatal("something was written without a yes")
+	}
+
+	asksOnce(t, e.ok("y\n", "sync"))
+	contains(t, e.read(e.skill()), "two")
+	contains(t, e.read(e.installed("mine")), "two")
+	if status := e.ok("", "status"); strings.Count(status, "ok") != 4 || strings.Contains(status, "gone") {
+		t.Fatalf("got status %q", status)
+	}
+}
+
+func TestSyncAsksOnlyWhenTheLockOrASkillWouldChange(t *testing.T) {
+	e := newEnv(t)
+	e.ok("y\n", "sync")
+
+	// A lost link and a lost state file are restored without a question.
+	state := filepath.Join(e.home, ".agents/skills/.skilt-state.json")
+	want := e.read(state)
+	for _, name := range []string{state, e.claude("review")} {
+		if err := os.Remove(name); err != nil {
+			t.Fatal(err)
+		}
+	}
+	e.ok("", "sync")
+	e.linked("review", reviewLink)
+	if got := e.read(state); got != want {
+		t.Fatalf("got state %q, want %q", got, want)
+	}
+
+	// A new ref at the same commit changes only the lockfile.
+	e.setCatalog(acme("main", review))
+	before := e.snapshot()
+	e.fails("needs confirmation", "", "sync")
+	e.ok("n\n", "sync")
+	if e.snapshot() != before {
+		t.Fatal("something was written without a yes")
+	}
+	contains(t, e.ok("y\n", "sync"), "lock acme/skills at "+e.git("rev-parse", "HEAD")[:12]+" (refs/heads/main)\nApply")
+	if got := e.locked()["acme/skills"].Ref; got != "main" {
+		t.Fatalf("got ref %q", got)
 	}
 }
 
@@ -601,7 +719,7 @@ func TestPatchesApplyInOrder(t *testing.T) {
 	e := newEnv(t)
 	e.write(filepath.Join(e.upstream, "skills/review/old.md"), "old\n")
 	first := e.release("one\ntwo\nthree", "v1.0.1")
-	e.ok("", "sync")
+	e.ok("y\n", "sync")
 
 	// Change, add (executable, binary, and ignored by Git) and delete files.
 	e.patch("0001-louder.patch", func(dir string) {
@@ -654,7 +772,7 @@ func TestPatchesApplyInOrder(t *testing.T) {
 
 func TestPatchThatDoesNotApply(t *testing.T) {
 	e := newEnv(t)
-	e.ok("", "sync")
+	e.ok("y\n", "sync")
 	lock := e.read(e.lock())
 	e.write(filepath.Join(e.patches(), "0001-bad.patch"), "--- a/SKILL.md\n+++ b/SKILL.md\n@@ -4 +4 @@\n-other\n+mine\n")
 	e.fails("patch 0001-bad.patch does not apply", "", "sync", "--force")
@@ -686,7 +804,7 @@ func TestRename(t *testing.T) {
 	e.write(filepath.Join(e.upstream, "skills/review/SKILL.md"), "---\r\ndescription: d\r\nname: \"review\"\r\n---\r\nname: body\r\n")
 	e.git("commit", "-qam", "crlf")
 	e.setCatalog(acme("", `"my-review": "skills/review"`))
-	e.ok("", "sync")
+	e.ok("y\n", "sync")
 	got := e.read(e.installed("my-review"))
 	if want := "---\r\ndescription: d\r\nname: my-review\r\n---\r\nname: body\r\n"; got != want {
 		t.Fatalf("got %q, want %q", got, want)
@@ -697,7 +815,7 @@ func TestRename(t *testing.T) {
 func TestDiffShowsLocalEdits(t *testing.T) {
 	e := newEnv(t)
 	e.fails("run skilt sync first", "", "diff", "review")
-	e.ok("", "sync")
+	e.ok("y\n", "sync")
 	if out := e.ok("", "diff", "review"); out != "" {
 		t.Fatalf("got %q", out)
 	}
@@ -711,7 +829,7 @@ func TestUpstreamDSStoreIsIgnored(t *testing.T) {
 	e := newEnv(t)
 	e.write(filepath.Join(e.upstream, "skills/review/.DS_Store"), "junk")
 	e.release("two", "v2.0.0")
-	e.ok("", "sync")
+	e.ok("y\n", "sync")
 	contains(t, e.ok("", "status"), "ok")
 }
 
@@ -721,7 +839,7 @@ func TestSyncLinksSkillsForClaude(t *testing.T) {
 	contains(t, out, "link review")
 	e.linked("review", "")
 
-	contains(t, e.ok("", "sync"), "done: link review")
+	contains(t, e.ok("y\n", "sync"), "done: link review")
 	e.linked("review", reviewLink)
 	contains(t, e.read(filepath.Join(e.claude("review"), "SKILL.md")), "one")
 
@@ -749,17 +867,6 @@ func TestSyncLinksSkillsForClaude(t *testing.T) {
 	e.linked("review", "")
 }
 
-func TestSyncLinksSkillKeptAtOldVersion(t *testing.T) {
-	e := newEnv(t)
-	e.ok("", "sync")
-	if err := os.Remove(e.claude("review")); err != nil {
-		t.Fatal(err)
-	}
-	e.write(e.skill(), "mine\n")
-	e.ok("n\n", "sync")
-	e.linked("review", reviewLink)
-}
-
 func TestSyncCleansDanglingLinks(t *testing.T) {
 	e := newEnv(t)
 	e.write(filepath.Join(e.home, "authored/SKILL.md"), "authored\n")
@@ -777,7 +884,7 @@ func TestSyncCleansDanglingLinks(t *testing.T) {
 	e.write(e.claude("own/SKILL.md"), "own\n")
 
 	// With names, sync leaves other links alone.
-	e.ok("", "sync", "review")
+	e.ok("y\n", "sync", "review")
 	e.linked("gone", links["gone"])
 
 	contains(t, e.ok("", "sync", "--dry-run"), "unlink gone")
@@ -822,7 +929,7 @@ func TestSyncRefusesSymlinkedClaudeDirectory(t *testing.T) {
 			e := newEnv(t)
 			target := t.TempDir()
 			e.symlink(target, filepath.Join(e.home, dir))
-			for _, args := range [][]string{{"sync", "--dry-run"}, {"sync"}} {
+			for _, args := range [][]string{{"sync", "--dry-run"}, {"sync", "--force"}} {
 				contains(t, e.ok("", args...), "skip links: "+filepath.Join(e.home, dir))
 			}
 			e.read(e.skill())
@@ -862,7 +969,7 @@ interviewer my-interview interview_2 2interview Interview interviewé`, "")
 		t.Fatalf("wrote the lock: %v", err)
 	}
 
-	if out := e.ok("", "sync"); strings.Contains(out, "is not in the catalog") {
+	if out := e.ok("y\n", "sync"); strings.Contains(out, "is not in the catalog") {
 		t.Fatalf("sync ran doctor: %q", out)
 	}
 	lock := e.read(e.lock())

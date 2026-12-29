@@ -14,14 +14,14 @@ import (
 	"github.com/victorlacorte/skilt/internal/source"
 )
 
-// Confirm asks a yes/no question. An error aborts the sync.
-type Confirm func(question string) (bool, error)
+// Confirm asks whether to apply the plan. An error aborts the sync.
+type Confirm func() (bool, error)
 
 // Options configures Sync.
 type Options struct {
 	Names   []string // Empty means the whole catalog, including removals.
 	DryRun  bool
-	Confirm Confirm // Nil means yes to everything.
+	Confirm Confirm // Nil means yes.
 	Out     io.Writer
 }
 
@@ -54,159 +54,218 @@ func (c change) describe() string {
 	return s
 }
 
+// plan is everything that a sync writes, and what it reports without writing.
+type plan struct {
+	lock        catalog.Lock
+	lockChanged bool
+	changes     []change
+	adopt       []string // Already as wanted: apply records them in the state file.
+	forget      []string // Left the catalog, nothing to remove: apply drops them from the state file.
+	blocked     []string
+	links       linkPlan
+}
+
 // Sync makes installed skills match the catalog and links them for Claude Code.
-// It works out every change and asks every question before it writes anything.
+// It shows the whole plan and asks once, and only if the lockfile or a skill
+// would change.
 func Sync(ctx context.Context, c *catalog.Catalog, d *Destination, o Options) error {
-	names := o.Names
-	if len(names) == 0 {
+	p, err := planSync(ctx, c, d, o.Names)
+	if err != nil {
+		return err
+	}
+	p.print(o.Out, c.Lock, d)
+	if o.DryRun {
+		return blockedError(p.blocked)
+	}
+	if o.Confirm != nil && (p.lockChanged || len(p.changes) > 0) {
+		yes, err := o.Confirm()
+		if err != nil {
+			return fmt.Errorf("nothing was changed: %w", err)
+		}
+		if !yes {
+			fmt.Fprintln(o.Out, "Nothing was changed.")
+			return blockedError(p.blocked)
+		}
+	}
+	if err := p.apply(ctx, c, d, o.Out); err != nil {
+		return err
+	}
+	return blockedError(p.blocked)
+}
+
+// planSync works out what syncing names changes, and writes nothing. Without
+// names it covers the whole catalog, including removals.
+func planSync(ctx context.Context, c *catalog.Catalog, d *Destination, names []string) (plan, error) {
+	var p plan
+	full := len(names) == 0
+	if full {
 		names = c.Names()
 	}
 	for _, name := range names {
 		if _, ok := c.Skills[name]; !ok {
-			return fmt.Errorf("%q is not in the catalog", name)
+			return p, fmt.Errorf("%q is not in the catalog", name)
 		}
 	}
-	names = slices.Compact(slices.Sorted(slices.Values(names)))
-
 	client := source.NewClient()
 	defer client.Close()
 
-	lock, rendered, err := relock(ctx, client, c, names)
+	lock, names, rendered, err := relock(ctx, client, c, names)
 	if err != nil {
-		return err
+		return p, err
 	}
-	var changes []change
-	var adopt, forget, blocked []string
+	p.lock = lock
 	for _, name := range names {
 		locked := lock[c.Skills[name].Repository]
 		condition, before, err := d.check(name, locked.Skills[name].Digest)
 		if err != nil {
-			return fmt.Errorf("%s: %w", name, err)
+			return p, fmt.Errorf("%s: %w", name, err)
 		}
 		if condition == OK {
-			adopt = append(adopt, name)
+			p.adopt = append(p.adopt, name)
 			continue
 		}
 		if condition == Blocked {
-			blocked = append(blocked, name)
+			p.blocked = append(p.blocked, name)
 			continue
 		}
 		files := rendered[name]
 		// relock renders only what it locks. A current skill comes from the lock.
 		if files == nil {
 			if files, err = renderLocked(ctx, client, c, name); err != nil {
-				return fmt.Errorf("%s: %w", name, err)
+				return p, fmt.Errorf("%s: %w", name, err)
 			}
 		}
 		ch := change{name: name, action: add, condition: condition, files: files, commit: locked.Commit}
 		if condition != Missing {
 			ch.action, ch.before = update, render.Digest(before)
 			if ch.diff, err = render.Diff(ctx, render.Side{Label: "installed/" + name, Files: before}, render.Side{Label: "updated/" + name, Files: files}); err != nil {
-				return fmt.Errorf("%s: %w", name, err)
+				return p, fmt.Errorf("%s: %w", name, err)
 			}
 		}
-		changes = append(changes, ch)
+		p.changes = append(p.changes, ch)
 	}
-
-	if len(o.Names) == 0 {
-		for repo, r := range lock {
-			maps.DeleteFunc(r.Skills, func(name string, _ catalog.LockedSkill) bool { return c.Skills[name].Repository != repo })
-			if len(r.Skills) == 0 {
-				delete(lock, repo)
-			}
-		}
-		for _, name := range slices.Sorted(maps.Keys(d.state.Skills)) {
-			if _, ok := c.Skills[name]; ok {
-				continue
-			}
-			condition, before, err := d.check(name, "")
-			if err != nil {
-				return fmt.Errorf("%s: %w", name, err)
-			}
-			if condition == Missing || condition == Blocked {
-				forget = append(forget, name)
-				continue
-			}
-			changes = append(changes, change{name: name, action: remove, condition: condition, before: render.Digest(before)})
+	if full {
+		if err := p.prune(c, d); err != nil {
+			return p, err
 		}
 	}
+	p.lockChanged = !reflect.DeepEqual(p.lock, c.Lock)
+	p.links, err = d.planLinks(names, p.changes, full)
+	return p, err
+}
 
-	links, err := d.planLinks(names, adopt, changes, len(o.Names) == 0)
-	if err != nil {
-		return err
-	}
-	for _, ch := range changes {
-		fmt.Fprintln(o.Out, ch.describe())
-	}
-	for _, name := range blocked {
-		fmt.Fprintf(o.Out, "skip %s: %s is a symlink or a file\n", name, d.path(name))
-	}
-	links.print(o.Out)
-	if len(changes) == 0 && len(blocked) == 0 && links.empty() {
-		fmt.Fprintln(o.Out, "Everything is in sync.")
-	}
-	if o.DryRun {
-		for _, ch := range changes {
-			fmt.Fprint(o.Out, ch.diff)
+// prune drops what left the catalog from the lock and plans its removal.
+func (p *plan) prune(c *catalog.Catalog, d *Destination) error {
+	for repo, r := range p.lock {
+		maps.DeleteFunc(r.Skills, func(name string, _ catalog.LockedSkill) bool { return c.Skills[name].Repository != repo })
+		if len(r.Skills) == 0 {
+			delete(p.lock, repo)
 		}
-		return blockedError(blocked)
 	}
-
-	var accepted []change
-	for _, ch := range changes {
-		if ch.action != add {
-			fmt.Fprint(o.Out, ch.diff)
-			if o.Confirm != nil {
-				yes, err := o.Confirm(ch.describe() + "?")
-				if err != nil {
-					return fmt.Errorf("nothing was changed: %w", err)
-				}
-				if !yes {
-					continue
-				}
-			}
+	for _, name := range slices.Sorted(maps.Keys(d.state.Skills)) {
+		if _, ok := c.Skills[name]; ok {
+			continue
 		}
-		accepted = append(accepted, ch)
+		condition, before, err := d.check(name, "")
+		if err != nil {
+			return fmt.Errorf("%s: %w", name, err)
+		}
+		if condition == Missing || condition == Blocked {
+			p.forget = append(p.forget, name)
+			continue
+		}
+		p.changes = append(p.changes, change{name: name, action: remove, condition: condition, before: render.Digest(before)})
 	}
+	return nil
+}
 
-	// Declining a change can change the links too.
-	if links, err = d.planLinks(names, adopt, accepted, len(o.Names) == 0); err != nil {
-		return fmt.Errorf("nothing was changed: %w", err)
+// print shows the plan. The diffs come first, so that the summary is right above
+// the question.
+func (p *plan) print(out io.Writer, old catalog.Lock, d *Destination) {
+	for _, ch := range p.changes {
+		fmt.Fprint(out, ch.diff)
 	}
+	printLock(out, old, p.lock)
+	for _, ch := range p.changes {
+		fmt.Fprintln(out, ch.describe())
+	}
+	for _, name := range p.blocked {
+		fmt.Fprintf(out, "skip %s: %s is a symlink or a file\n", name, d.path(name))
+	}
+	p.links.print(out)
+	if !p.lockChanged && len(p.changes) == 0 && len(p.blocked) == 0 && p.links.empty() {
+		fmt.Fprintln(out, "Everything is in sync.")
+	}
+}
 
-	if !reflect.DeepEqual(lock, c.Lock) {
-		if err := c.SaveLock(lock); err != nil {
+// printLock lists each repository whose entry in the lockfile changes or is
+// dropped.
+func printLock(out io.Writer, old, lock catalog.Lock) {
+	for _, repo := range slices.Sorted(maps.Keys(lock)) {
+		was, r := old[repo], lock[repo]
+		if reflect.DeepEqual(was, r) {
+			continue
+		}
+		line := fmt.Sprintf("lock %s at %s", repo, r.Commit[:12])
+		if r.ResolvedRef != "" { // Empty when the ref is a commit.
+			line += " (" + r.ResolvedRef + ")"
+		}
+		if was.Commit != "" && was.Commit != r.Commit {
+			line += ", was at " + was.Commit[:12]
+		}
+		fmt.Fprintln(out, line)
+	}
+	for _, repo := range slices.Sorted(maps.Keys(old)) {
+		if _, ok := lock[repo]; !ok {
+			fmt.Fprintf(out, "unlock %s\n", repo)
+		}
+	}
+}
+
+// apply writes the plan, unless a skill it changes was edited since.
+func (p *plan) apply(ctx context.Context, c *catalog.Catalog, d *Destination, out io.Writer) error {
+	// With --force there was no question, but planning takes a while too.
+	for _, ch := range p.changes {
+		if err := d.verify(ch); err != nil {
+			return fmt.Errorf("nothing was changed: %s: %w", ch.name, err)
+		}
+	}
+	if p.lockChanged {
+		if err := c.SaveLock(p.lock); err != nil {
 			return err
 		}
 	}
-	for _, name := range adopt {
-		locked := lock[c.Skills[name].Repository]
+	for _, name := range p.adopt {
+		locked := p.lock[c.Skills[name].Repository]
 		if err := d.record(name, installed{locked.Commit, locked.Skills[name].Digest}); err != nil {
 			return err
 		}
 	}
-	for _, name := range forget {
+	for _, name := range p.forget {
 		if err := d.forget(name); err != nil {
 			return err
 		}
 	}
-	for _, ch := range accepted {
+	for _, ch := range p.changes {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		if err := d.apply(ch); err != nil {
+		var err error
+		if ch.action == remove {
+			err = d.remove(ch.name)
+		} else {
+			err = d.replace(ch.name, ch.files, ch.commit)
+		}
+		if err != nil {
 			return fmt.Errorf("%s: %w", ch.name, err)
 		}
-		fmt.Fprintf(o.Out, "done: %s %s\n", ch.action, ch.name)
+		fmt.Fprintf(out, "done: %s %s\n", ch.action, ch.name)
 	}
-	if err := d.applyLinks(links, o.Out); err != nil {
-		return err
-	}
-	return blockedError(blocked)
+	return d.applyLinks(p.links, out)
 }
 
-func (d *Destination) apply(ch change) error {
-	// The skill may have been edited while a prompt was waiting.
+// verify checks that the installed skill is still the one ch was planned for.
+func (d *Destination) verify(ch change) error {
 	condition, now, err := d.check(ch.name, "")
 	if err != nil {
 		return err
@@ -218,10 +277,7 @@ func (d *Destination) apply(ch change) error {
 	if !unchanged {
 		return errors.New("changed while skilt was running; run sync again")
 	}
-	if ch.action == remove {
-		return d.remove(ch.name)
-	}
-	return d.replace(ch.name, ch.files, ch.commit)
+	return nil
 }
 
 func blockedError(names []string) error {

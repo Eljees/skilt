@@ -180,7 +180,7 @@ func runStatus(_ context.Context, flags *flag.FlagSet, args []string, _ install.
 func runSync(ctx context.Context, flags *flag.FlagSet, args []string, confirm install.Confirm, out io.Writer) error {
 	dir := catalogFlag(flags)
 	dryRun := flags.Bool("dry-run", false, "show what would change, without changing it")
-	force := flags.Bool("force", false, "do not ask before updating or removing a skill, even if local edits would be lost")
+	force := flags.Bool("force", false, "do not ask before changing the lockfile or installed skills, even if local edits would be lost")
 	if err := parse(flags, args); err != nil {
 		return err
 	}
@@ -239,11 +239,11 @@ func runDoctor(ctx context.Context, flags *flag.FlagSet, args []string, _ instal
 
 func prompt(ctx context.Context, in io.Reader, interactive bool, out io.Writer) install.Confirm {
 	reader := bufio.NewReader(in)
-	return func(question string) (bool, error) {
+	return func() (bool, error) {
 		if !interactive {
-			return false, fmt.Errorf("%s needs confirmation; run in a terminal or pass --force", strings.TrimSuffix(question, "?"))
+			return false, errors.New("the plan needs confirmation; run in a terminal or pass --force")
 		}
-		fmt.Fprintf(out, "%s [y/N] ", question)
+		fmt.Fprint(out, "Apply these changes? [y/N] ")
 		type answer struct {
 			line string
 			err  error

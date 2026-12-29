@@ -10,11 +10,11 @@ import (
 	"github.com/victorlacorte/skilt/internal/source"
 )
 
-// relock returns the lock that syncing names leads to, and the files of the
-// skills it locked on the way. A repository keeps its commit until its ref
-// changes. When it gets a commit, all its skills are locked, named or not,
-// because they share it.
-func relock(ctx context.Context, client *source.Client, c *catalog.Catalog, names []string) (catalog.Lock, map[string][]render.File, error) {
+// relock returns the lock that syncing names leads to, the skills to sync, and
+// the files of the skills it locked on the way. A repository keeps its commit
+// until its ref changes. All its skills share the commit, so getting one locks
+// all of them, and moving to another also syncs all of them, named or not.
+func relock(ctx context.Context, client *source.Client, c *catalog.Catalog, names []string) (catalog.Lock, []string, map[string][]render.File, error) {
 	lock := c.Lock.Clone()
 	resolved := map[string]bool{} // Repositories that got a commit just now.
 	for _, name := range names {
@@ -24,29 +24,36 @@ func relock(ctx context.Context, client *source.Client, c *catalog.Catalog, name
 		}
 		ref, commit, err := client.Resolve(ctx, s.Repository, s.Ref)
 		if err != nil {
-			return nil, nil, fmt.Errorf("%s: %w", name, err)
+			return nil, nil, nil, fmt.Errorf("%s: %w", name, err)
 		}
 		lock[s.Repository] = catalog.LockedRepository{Ref: s.Ref, ResolvedRef: ref, Commit: commit, Skills: map[string]catalog.LockedSkill{}}
 		resolved[s.Repository] = true
 	}
 
+	var synced []string // In order, each once.
 	rendered := map[string][]render.File{}
 	for _, name := range c.Names() {
 		s := c.Skills[name]
-		if _, current := c.Current(name); current {
+		was := c.Lock[s.Repository].Commit
+		moved := was != "" && was != lock[s.Repository].Commit
+		wanted := moved || slices.Contains(names, name)
+		if wanted {
+			synced = append(synced, name)
+		}
+		if !wanted && !resolved[s.Repository] {
 			continue
 		}
-		if !resolved[s.Repository] && !slices.Contains(names, name) {
+		if _, current := c.Current(name); current {
 			continue
 		}
 		files, err := renderAt(ctx, client, c, name, lock[s.Repository].Commit)
 		if err != nil {
-			return nil, nil, fmt.Errorf("%s: %w", name, err)
+			return nil, nil, nil, fmt.Errorf("%s: %w", name, err)
 		}
 		lock[s.Repository].Skills[name] = catalog.LockedSkill{Path: s.Path, Patches: c.LockPatches(name), Digest: render.Digest(files)}
 		rendered[name] = files
 	}
-	return lock, rendered, nil
+	return lock, synced, rendered, nil
 }
 
 // renderAt renders a skill from upstream at commit, with the catalog's patches.
