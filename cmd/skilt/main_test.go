@@ -20,14 +20,14 @@ type env struct {
 func newEnv(t *testing.T) *env {
 	t.Helper()
 	root := t.TempDir()
-	e := &env{t, filepath.Join(root, "home"), filepath.Join(root, "catalog"), filepath.Join(root, "remotes/acme/skills.git")}
+	e := &env{t, filepath.Join(root, "home"), filepath.Join(root, "config/skilt"), filepath.Join(root, "remotes/acme/skills.git")}
 	for _, dir := range []string{e.home, e.catalog, e.upstream} {
 		if err := os.MkdirAll(dir, 0o755); err != nil {
 			t.Fatal(err)
 		}
 	}
 	for k, v := range map[string]string{
-		"HOME": e.home, "SKILT_CATALOG": e.catalog,
+		"HOME": e.home, "XDG_CONFIG_HOME": filepath.Dir(e.catalog),
 		"GIT_CONFIG_GLOBAL": os.DevNull, "GIT_CONFIG_NOSYSTEM": "1",
 		"GIT_CONFIG_COUNT":   "1",
 		"GIT_CONFIG_KEY_0":   "url.file://" + filepath.Join(root, "remotes") + "/.insteadOf",
@@ -157,6 +157,47 @@ func TestSyncReinstallsLockedCommit(t *testing.T) {
 	contains(t, e.ok("", "status"), "missing")
 	e.ok("", "sync")
 	contains(t, e.read(e.skill()), "one")
+}
+
+func TestCatalogLocation(t *testing.T) {
+	e := newEnv(t)
+	fallback := filepath.Join(e.home, ".config/skilt/catalog.json")
+	t.Setenv("SKILT_CATALOG", e.catalog) // No longer read.
+	// From here, a wrongly honored relative "config" would find the catalog.
+	t.Chdir(filepath.Dir(filepath.Dir(e.catalog)))
+	for _, xdg := range []string{"", "config"} {
+		t.Setenv("XDG_CONFIG_HOME", xdg)
+		e.fails("no catalog at "+fallback+"; see https://github.com/victorlacorte/skilt#readme", "", "status")
+		contains(t, e.ok("", "status", "--catalog", e.catalog), "review")
+	}
+	e.write(fallback, e.read(filepath.Join(e.catalog, "catalog.json")))
+	contains(t, e.ok("", "status"), "review")
+}
+
+func TestSyncWritesThroughSymlinkedLock(t *testing.T) {
+	e := newEnv(t)
+	target := filepath.Join(filepath.Dir(e.catalog), "stowed.lock.json")
+	e.write(target, `{"schemaVersion": 1, "skills": {}}`)
+	// Relative, as stow makes them.
+	if err := os.Symlink("../stowed.lock.json", e.lock()); err != nil {
+		t.Fatal(err)
+	}
+	linked := func() {
+		t.Helper()
+		if got, err := os.Readlink(e.lock()); err != nil || got != "../stowed.lock.json" {
+			t.Fatalf("the link was replaced: %q %v", got, err)
+		}
+	}
+	e.ok("", "sync")
+	linked()
+	contains(t, e.read(target), "refs/tags/v1.0.0")
+
+	// A dangling link is an error, not something to replace with a file.
+	if err := os.Remove(target); err != nil {
+		t.Fatal(err)
+	}
+	e.fails(e.lock()+": ", "", "sync")
+	linked()
 }
 
 func TestSyncRejectsLockMismatch(t *testing.T) {

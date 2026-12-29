@@ -32,7 +32,7 @@ sync    makes ~/.agents/skills match the catalog and lockfile; it asks before
 diff    shows local edits to an installed skill
 patch   creates a copy of a skill to edit, or saves the edits as a patch
 
-  --catalog DIR  catalog directory (default $SKILT_CATALOG or ~/.config/skilt)
+  --catalog DIR  catalog directory (default $XDG_CONFIG_HOME/skilt or ~/.config/skilt)
   --dry-run      show what would change
   --force        do not ask, even when local edits would be lost
   --save DIR     save the edits made in DIR, a copy created by skilt patch
@@ -64,7 +64,7 @@ func run(ctx context.Context, args []string, in io.Reader, interactive bool, out
 	command := args[0]
 	flags := flag.NewFlagSet(command, flag.ContinueOnError)
 	flags.SetOutput(io.Discard)
-	dir := flags.String("catalog", os.Getenv("SKILT_CATALOG"), "")
+	dir := flags.String("catalog", "", "")
 	var dryRun, force bool
 	var save, title string
 	switch command {
@@ -112,7 +112,13 @@ func run(ctx context.Context, args []string, in io.Reader, interactive bool, out
 		return err
 	}
 	if *dir == "" {
-		*dir = filepath.Join(home, ".config", "skilt")
+		// Not os.UserConfigDir, which is ~/Library/Application Support on macOS.
+		config := os.Getenv("XDG_CONFIG_HOME")
+		// The XDG specification says to ignore relative paths.
+		if !filepath.IsAbs(config) {
+			config = filepath.Join(home, ".config")
+		}
+		*dir = filepath.Join(config, "skilt")
 	}
 	c, err := catalog.Load(*dir)
 	if err != nil {

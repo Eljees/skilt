@@ -84,7 +84,11 @@ type Catalog struct {
 func Load(dir string) (*Catalog, error) {
 	var c file[Source]
 	catalogPath := filepath.Join(dir, catalogFile)
-	if err := ReadJSON(catalogPath, &c); err != nil {
+	err := ReadJSON(catalogPath, &c)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil, fmt.Errorf("no catalog at %s; see https://github.com/victorlacorte/skilt#readme", catalogPath)
+	}
+	if err != nil {
 		return nil, err
 	}
 	if c.SchemaVersion != catalogVersion {
@@ -232,9 +236,17 @@ func (c *Catalog) LockPatches(name string) []LockedPatch {
 	return locked
 }
 
-// SaveLock replaces the lockfile.
+// SaveLock replaces the lockfile, or its target if the lockfile is a symlink.
 func (c *Catalog) SaveLock(lock map[string]Locked) error {
-	if err := WriteJSON(filepath.Join(c.Dir, lockFile), file[Locked]{lockVersion, lock}); err != nil {
+	lockPath := filepath.Join(c.Dir, lockFile)
+	target := lockPath
+	// Write through a link, such as one made by stow, instead of replacing it.
+	if info, err := os.Lstat(lockPath); err == nil && info.Mode()&fs.ModeSymlink != 0 {
+		if target, err = filepath.EvalSymlinks(lockPath); err != nil {
+			return fmt.Errorf("%s: %w", lockPath, err)
+		}
+	}
+	if err := WriteJSON(target, file[Locked]{lockVersion, lock}); err != nil {
 		return err
 	}
 	c.Lock = lock

@@ -9,9 +9,25 @@ skilt sync --catalog ./catalog
 skilt status --catalog ./catalog
 ```
 
-`catalog/catalog.json` lists the skills and is edited by hand. `catalog/catalog.lock.json` records the commit, date and content digest of each one, and is written by `skilt sync`. Commit both.
+## Catalog
 
-Without `--catalog`, skilt uses `$SKILT_CATALOG`, then `~/.config/skilt`.
+skilt reads its catalog, lockfile and patches from `$XDG_CONFIG_HOME/skilt`, or `~/.config/skilt` when that variable is unset, empty or relative. `--catalog DIR` overrides it.
+
+`catalog.json` lists the skills and is edited by hand:
+
+```json
+{
+  "schemaVersion": 2,
+  "skills": {
+    "unslop": {
+      "repository": "cursor/plugins",
+      "path": "pstack/skills/unslop"
+    }
+  }
+}
+```
+
+`skilt sync` writes `catalog.lock.json` next to it, with the commit, date and content digest of each skill. Commit both. A symlinked lockfile is updated through the link, so you can manage the directory with `stow --no-folding`.
 
 ## Patching a skill
 
@@ -21,7 +37,7 @@ skilt patch unslop --save DIR --title shorter-intro # saves the edits as a patch
 skilt sync unslop
 ```
 
-Patches are stored in `catalog/patches/<name>/` and apply in number order. If one does not apply, `sync` stops before changing anything.
+Patches are stored in `patches/<name>/` in the catalog directory and apply in number order. If one does not apply, `sync` stops before changing anything.
 
 `skilt diff NAME` shows edits made directly to an installed skill.
 
