@@ -21,6 +21,7 @@ const (
 	catalogFile = "catalog.json"
 	lockFile    = "catalog.lock.json"
 	patchDir    = "patches"
+	patchExt    = ".patch"
 	readme      = "https://github.com/victorlacorte/skilt#readme"
 )
 
@@ -30,7 +31,6 @@ var (
 	refPattern    = regexp.MustCompile(`^[A-Za-z0-9_][A-Za-z0-9_./@+-]*$`)
 	oidPattern    = regexp.MustCompile(`^[0-9a-f]{40}$`)
 	digestPattern = regexp.MustCompile(`^sha256:[0-9a-f]{64}$`)
-	patchPattern  = regexp.MustCompile(`^([0-9]{4})-[a-z0-9]+(-[a-z0-9]+)*\.patch$`)
 )
 
 // Source says where a skill comes from.
@@ -46,18 +46,6 @@ type repository struct {
 	Skills map[string]string `json:"skills"` // Installed name to upstream path.
 }
 
-// Patch is a local change on top of a skill, in `git apply` format.
-type Patch struct {
-	Name string
-	Data []byte
-}
-
-// LockedPatch identifies the exact patch used for a LockedSkill.
-type LockedPatch struct {
-	Name   string `json:"name"`
-	SHA256 string `json:"sha256"`
-}
-
 // Lock is the lockfile. It maps each repository to the one commit that all of
 // its skills come from.
 type Lock map[string]LockedRepository
@@ -70,11 +58,11 @@ type LockedRepository struct {
 	Skills      map[string]LockedSkill `json:"skills"`
 }
 
-// LockedSkill is a skill's path, patches and digest at its repository's commit.
+// LockedSkill is a skill's path, patch and digest at its repository's commit.
 type LockedSkill struct {
-	Path    string        `json:"path"`
-	Patches []LockedPatch `json:"patches,omitempty"`
-	Digest  string        `json:"digest"` // Installed content, after patches.
+	Path   string `json:"path"`
+	Patch  string `json:"patch,omitempty"` // Digest of the patch file.
+	Digest string `json:"digest"`          // Installed content, after the patch.
 }
 
 // Locked is what the lockfile says about one skill, with its repository's commit.
@@ -96,8 +84,8 @@ func (l Lock) Clone() Lock {
 // Catalog is a catalog directory loaded into memory.
 type Catalog struct {
 	Dir     string
-	Skills  map[string]Source  // By installed name.
-	Patches map[string][]Patch // In the order they apply.
+	Skills  map[string]Source // By installed name.
+	Patches map[string][]byte // By installed name, in `git apply` format.
 	Lock    Lock
 }
 
@@ -149,6 +137,10 @@ func loadLock(name string) (Lock, error) {
 	if errors.Is(err, fs.ErrNotExist) {
 		return Lock{}, nil
 	}
+	// The lockfile is generated, so an unknown member comes from another version.
+	if errors.Is(err, jsonv2.ErrUnknownName) {
+		return nil, fmt.Errorf("%s: the file format changed; see %s", name, readme)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -185,49 +177,32 @@ func readRepositories[T any](name string) (map[string]T, error) {
 	return repos, nil
 }
 
-// loadPatches rejects anything it does not recognize: a misnamed patch that was
-// skipped would install the wrong content.
-func loadPatches(root string, skills map[string]Source) (map[string][]Patch, error) {
-	patches := map[string][]Patch{}
-	dirs, err := os.ReadDir(root)
+// loadPatches reads the patch of each skill that has one. It rejects anything it
+// does not recognize: a misnamed patch that was skipped would install the wrong
+// content.
+func loadPatches(root string, skills map[string]Source) (map[string][]byte, error) {
+	patches := map[string][]byte{}
+	entries, err := os.ReadDir(root)
 	if errors.Is(err, fs.ErrNotExist) {
 		return patches, nil
 	}
 	if err != nil {
 		return nil, err
 	}
-	for _, d := range dirs {
-		name := d.Name()
-		if name == ".DS_Store" {
+	for _, e := range entries {
+		if e.Name() == ".DS_Store" {
 			continue
 		}
-		dir := filepath.Join(root, name)
+		file := filepath.Join(root, e.Name())
+		name, ok := strings.CutSuffix(e.Name(), patchExt)
+		if !ok {
+			return nil, fmt.Errorf("%s: want one patch file per skill, named like NAME%s; see %s", file, patchExt, readme)
+		}
 		if _, ok := skills[name]; !ok {
-			return nil, fmt.Errorf("%s: no skill named %q in the catalog", dir, name)
+			return nil, fmt.Errorf("%s: no skill named %q in the catalog", file, name)
 		}
-		entries, err := os.ReadDir(dir) // Sorted by name.
-		if err != nil {
+		if patches[name], err = os.ReadFile(file); err != nil {
 			return nil, err
-		}
-		numbers := map[string]string{}
-		for _, e := range entries {
-			if e.Name() == ".DS_Store" {
-				continue
-			}
-			file := filepath.Join(dir, e.Name())
-			m := patchPattern.FindStringSubmatch(e.Name())
-			if m == nil {
-				return nil, fmt.Errorf("%s: patches must be named like 0001-title.patch", file)
-			}
-			if other, ok := numbers[m[1]]; ok {
-				return nil, fmt.Errorf("%s: has the same number as %s", file, other)
-			}
-			numbers[m[1]] = e.Name()
-			data, err := os.ReadFile(file)
-			if err != nil {
-				return nil, err
-			}
-			patches[name] = append(patches[name], Patch{e.Name(), data})
 		}
 	}
 	return patches, nil
@@ -237,7 +212,7 @@ func loadPatches(root string, skills map[string]Source) (map[string][]Patch, err
 func (c *Catalog) Names() []string { return slices.Sorted(maps.Keys(c.Skills)) }
 
 // Pinned returns what the lockfile says about name if it still has the
-// catalog's source. Its commit is then still wanted, even if the patches changed.
+// catalog's source. Its commit is then still wanted, even if the patch changed.
 func (c *Catalog) Pinned(name string) (Locked, bool) {
 	s := c.Skills[name]
 	r := c.Lock[s.Repository]
@@ -248,22 +223,23 @@ func (c *Catalog) Pinned(name string) (Locked, bool) {
 	return Locked{Commit: r.Commit, LockedSkill: l}, true
 }
 
-// Current is like Pinned, but also requires the same patches.
+// Current is like Pinned, but also requires the same patch.
 func (c *Catalog) Current(name string) (Locked, bool) {
 	l, ok := c.Pinned(name)
-	if !ok || !slices.Equal(l.Patches, c.LockPatches(name)) {
+	if !ok || l.Patch != c.LockPatch(name) {
 		return Locked{}, false
 	}
 	return l, true
 }
 
-// LockPatches returns the lockfile form of the catalog's patches for name.
-func (c *Catalog) LockPatches(name string) []LockedPatch {
-	var locked []LockedPatch
-	for _, p := range c.Patches[name] {
-		locked = append(locked, LockedPatch{p.Name, fmt.Sprintf("%x", sha256.Sum256(p.Data))})
+// LockPatch returns the lockfile form of the catalog's patch for name, which is
+// empty if there is none.
+func (c *Catalog) LockPatch(name string) string {
+	patch, ok := c.Patches[name]
+	if !ok {
+		return ""
 	}
-	return locked
+	return fmt.Sprintf("sha256:%x", sha256.Sum256(patch))
 }
 
 // SaveLock replaces the lockfile, or its target if the lockfile is a symlink.

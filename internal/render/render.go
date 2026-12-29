@@ -14,7 +14,6 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/victorlacorte/skilt/internal/catalog"
 	"github.com/victorlacorte/skilt/internal/git"
 )
 
@@ -36,10 +35,10 @@ type File struct {
 	Data []byte // For a symlink, its target.
 }
 
-// Skill renders upstream files into the skill installed as name: it applies
-// patches in order, then sets the name in SKILL.md.
-func Skill(ctx context.Context, name string, upstream []File, patches []catalog.Patch) ([]File, error) {
-	files, err := applyPatches(ctx, upstream, patches)
+// Skill renders upstream files into the skill installed as name: it applies the
+// patch, if any, then sets the name in SKILL.md.
+func Skill(ctx context.Context, name string, upstream []File, patch []byte) ([]File, error) {
+	files, err := applyPatch(ctx, upstream, patch)
 	if err != nil {
 		return nil, err
 	}
@@ -54,8 +53,8 @@ func Skill(ctx context.Context, name string, upstream []File, patches []catalog.
 	return nil, errors.New("no SKILL.md")
 }
 
-// applyPatches applies patches to upstream files in order.
-func applyPatches(ctx context.Context, upstream []File, patches []catalog.Patch) ([]File, error) {
+// applyPatch applies patch to upstream files. A nil patch changes nothing.
+func applyPatch(ctx context.Context, upstream []File, patch []byte) ([]File, error) {
 	if err := checkPaths(upstream); err != nil {
 		return nil, err
 	}
@@ -68,12 +67,12 @@ func applyPatches(ctx context.Context, upstream []File, patches []catalog.Patch)
 	if err := Write(dir, upstream); err != nil {
 		return nil, err
 	}
-	for _, p := range patches {
-		if _, err := git.Isolated(ctx, dir, p.Data, "apply", "--whitespace=nowarn", "-"); err != nil {
-			return nil, fmt.Errorf("patch %s does not apply: %w", p.Name, err)
+	if patch != nil {
+		if _, err := git.Isolated(ctx, dir, patch, "apply", "--whitespace=nowarn", "-"); err != nil {
+			return nil, fmt.Errorf("the patch does not apply: %w", err)
 		}
 	}
-	// Reading the result back, even without patches, ensures that it matches
+	// Reading the result back, even without a patch, ensures that it matches
 	// what Read will later find installed.
 	files, err := Read(dir)
 	if err != nil {

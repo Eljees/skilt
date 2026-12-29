@@ -1,6 +1,6 @@
 # skilt
 
-skilt (skill + quilt) installs agent skills into `~/.agents/skills`, pinned to exact upstream commits, with your own patches on top.
+skilt (skill + quilt) installs agent skills into `~/.agents/skills`, pinned to exact upstream commits, with your own patch on top of each.
 
 ## Getting started
 
@@ -48,7 +48,12 @@ All skills of a repository come from one commit, which `skilt sync` records in `
 
 A new repository is locked to its `ref`, or without one to the HEAD of its default branch. A skill added later comes from the same commit. The commit only moves when you change the `ref`, which locks all the repository's skills again, or when you [upgrade](#upgrading). When it moves, `skilt sync NAME` syncs all of that repository's skills, named or not, so that they stay on one commit.
 
-A catalog or lockfile with a `schemaVersion` uses an older format and is rejected. Rewrite `catalog.json` as above and delete `catalog.lock.json`, so that `sync` writes a new one.
+### Older formats
+
+skilt rejects files in an older format instead of converting them. There are two cases:
+
+- **The catalog or lockfile has a `schemaVersion`.** Rewrite `catalog.json` as above and delete `catalog.lock.json`, so that `sync` writes a new one.
+- **The lockfile has `patches` lists, or patches are in `patches/<name>/`.** Skills used to have several patches. Delete each `patches` list from `catalog.lock.json`, but keep the file so that the commits do not move. Replace each directory with one `patches/<name>.patch`. If it holds a single patch, move that file. If it holds several, first follow [Patching a skill](#patching-a-skill), giving `git apply` the old files, `~/.config/skilt/patches/<name>/*.patch`, instead of `"$patch"`, and then delete the directory. Then run `skilt sync`.
 
 ## Sync
 
@@ -64,9 +69,9 @@ A skill blocked by a symlink or a file is not part of the plan: `sync` reports i
 
 `skilt upgrade OWNER/REPO...` moves locked repositories to the latest commit of their `ref`: the tip of a branch, or without a `ref` the HEAD of the default branch. `skilt upgrade --all` does it for every repository in the catalog. A repository pinned to a commit does not move. One pinned to a tag stays on that tag, so it only moves if the tag itself was moved upstream. To go to another version, change `ref` and run `skilt sync`.
 
-An upgrade is a `sync` of the chosen repositories' skills that resolves their refs again: it shows the plan, asks once, and takes `--dry-run` and `--force`. It removes no skill and leaves other repositories alone. As in `sync`, each diff starts from the installed skill, or from the locked one if the skill is not installed. To see only what changed upstream in one skill, patches included, run `skilt diff --upstream NAME`, which writes nothing.
+An upgrade is a `sync` of the chosen repositories' skills that resolves their refs again: it shows the plan, asks once, and takes `--dry-run` and `--force`. It removes no skill and leaves other repositories alone. As in `sync`, each diff starts from the installed skill, or from the locked one if the skill is not installed. To see only what changed upstream in one skill, with your patch applied to both versions, run `skilt diff --upstream NAME`, which writes nothing.
 
-If a patch no longer applies at the new commit, or a skill's path is gone, the error names the skill and the commit, and nothing is written. Fix a moved path in `catalog.json`. For a patch, check out the commit from the error and remake it, and any that follow it, as under [Patching a skill](#patching-a-skill). In both cases, run `skilt upgrade` again rather than `skilt sync`, which would still use the old commit.
+If a patch no longer applies at the new commit, or a skill's path is gone, the error names the skill and the commit, and nothing is written. Fix a moved path in `catalog.json`. For a patch, follow [Patching a skill](#patching-a-skill) with the commit from the error, and resolve the conflicts. In both cases, run `skilt upgrade` again rather than `skilt sync`, which would still use the old commit.
 
 ## Claude Code
 
@@ -76,7 +81,7 @@ A file, a directory or a link to somewhere else with a skill's name is reported 
 
 ## References between skills
 
-Skills mention each other by name, and a mention breaks when the name does not lead to that skill on your machine. `skilt doctor` lists the places where a catalog skill, with its patches, mentions another skill of its repository that:
+Skills mention each other by name, and a mention breaks when the name does not lead to that skill on your machine. `skilt doctor` lists the places where a catalog skill, with its patch, mentions another skill of its repository that:
 
 - is not in the catalog,
 - is installed under another name, or
@@ -92,36 +97,34 @@ doctor fetches the locked commits, so it needs the network, and each repository 
 
 ## Patching a skill
 
-Patches live in `patches/<name>/` in the catalog directory, are named like `0001-title.patch` and apply in number order. If one does not apply, `sync` stops before changing anything. They apply before the skill is renamed, so they use its upstream name.
+A skill has at most one patch, `patches/<name>.patch` in the catalog directory. It holds every change you want on top of the upstream skill. `sync` applies it to the upstream files at the locked commit, never to the installed copy. If it does not apply, `sync` stops before changing anything. It applies before the skill is renamed, so it uses the upstream name.
 
-skilt does not create patches. Use Git in a checkout of the upstream repository:
+skilt does not create patches. Use Git in a checkout of the upstream repository. The steps are the same for a new patch, a change to one, and one that no longer applies:
 
 ```sh
-patches=~/.config/skilt/patches/unslop # in your catalog directory
+patch=~/.config/skilt/patches/unslop.patch # in your catalog directory
 git clone https://github.com/cursor/plugins
-git -C plugins checkout COMMIT         # the repository's commit in catalog.lock.json
-cd plugins/pstack/skills/unslop        # the skill's path in catalog.json
+git -C plugins checkout COMMIT             # from catalog.lock.json, or from a failed upgrade's error
+cd plugins/pstack/skills/unslop            # the skill's path in catalog.json
 
-# If the skill already has patches, start from their result.
-# If it has none yet, skip both of these lines.
-git apply --index --directory="$(git rev-parse --show-prefix)" "$patches"/*.patch
-git commit -m patched
+# If the skill already has a patch, start from its result. If not, skip this.
+git apply --3way --directory="$(git rev-parse --show-prefix)" "$patch"
 
-# Edit the files, then save the changes. NNNN is 0001, or the next number
-# after the existing patches.
+# Edit the files and resolve any conflicts, then save all the changes.
 git add -A .
-mkdir -p "$patches"
-git diff-index -p --cached --binary --relative HEAD > "$patches/NNNN-title.patch"
-skilt sync unslop
+mkdir -p "$(dirname "$patch")"
+git diff-index -p --cached --binary --relative HEAD > "$patch"
 ```
 
-Without `--directory`, `git apply` run in a subdirectory silently skips the patches. `git diff-index` ignores your diff settings, such as `diff.noprefix`, which would change the paths in the patch.
+Then run `skilt sync unslop`, or the same `skilt upgrade` command again if you are fixing a failed upgrade. To drop a patch, delete its file and run `skilt sync unslop`.
+
+Without `--directory`, `git apply` run in a subdirectory silently skips the patch. `git diff-index` ignores your diff settings, such as `diff.noprefix`, which would change the paths in the patch.
 
 `skilt diff NAME` shows edits made directly to an installed skill.
 
 ## Renaming a skill
 
-The key under `skills` is the installed name. If it differs from upstream, skilt rewrites `name:` in `SKILL.md`. Changing the key of an existing entry makes it a new skill: rename its patch directory too. It comes from the same commit as before.
+The key under `skills` is the installed name. If it differs from upstream, skilt rewrites `name:` in `SKILL.md`. Changing the key of an existing entry makes it a new skill: rename its patch too. It comes from the same commit as before.
 
 ## License
 

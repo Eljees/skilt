@@ -751,20 +751,19 @@ func TestUpgradeNeedsALockedRepository(t *testing.T) {
 func TestUpgradeErrorsWriteNothing(t *testing.T) {
 	e := newEnv(t)
 	e.setCatalog(acme("", review+`, "again": "skills/review"`))
-	patch := filepath.Join(e.catalog, "patches/review/0001-mine.patch")
-	e.write(patch, "--- a/SKILL.md\n+++ b/SKILL.md\n@@ -4 +4 @@\n-one\n+patched\n")
+	e.write(e.patchFile(), "--- a/SKILL.md\n+++ b/SKILL.md\n@@ -4 +4 @@\n-one\n+patched\n")
 	e.ok("y\n", "sync")
 	latest := e.release("two", "")
 
 	before := e.snapshot()
-	want := "review: acme/skills at " + latest + ": patch 0001-mine.patch does not apply"
+	want := "review: acme/skills at " + latest + ": the patch does not apply"
 	e.fails(want, "", "upgrade", "--force", "--all")
 	e.fails(want, "", "diff", "--upstream", "review")
 	if e.snapshot() != before {
 		t.Fatal("a failed upgrade wrote something")
 	}
 
-	if err := os.Remove(patch); err != nil {
+	if err := os.Remove(e.patchFile()); err != nil {
 		t.Fatal(err)
 	}
 	e.ok("", "sync", "--force")
@@ -784,7 +783,7 @@ func TestUpgradeErrorsWriteNothing(t *testing.T) {
 
 func TestDiffUpstream(t *testing.T) {
 	e := newEnv(t)
-	e.write(filepath.Join(e.catalog, "patches/review/0001-mine.patch"), "--- a/SKILL.md\n+++ b/SKILL.md\n@@ -4 +4,2 @@\n one\n+patched\n")
+	e.write(e.patchFile(), "--- a/SKILL.md\n+++ b/SKILL.md\n@@ -4 +4,2 @@\n one\n+patched\n")
 	e.ok("y\n", "sync")
 	if out := e.ok("", "diff", "--upstream", "review"); out != "" {
 		t.Fatalf("got diff %q", out)
@@ -871,30 +870,30 @@ func TestInvalidInput(t *testing.T) {
 	e.fails("want a JSON object", "", "sync", "--force")
 }
 
-func (e *env) patches() string { return filepath.Join(e.catalog, "patches/review") }
+func (e *env) patchFile() string { return filepath.Join(e.catalog, "patches/review.patch") }
 
-// patch saves what edit does to the upstream skill as a patch file, and then
+// patch saves what edit does to the upstream skill as its patch file, and then
 // undoes it upstream.
-func (e *env) patch(file string, edit func(dir string)) {
+func (e *env) patch(edit func(dir string)) {
 	e.t.Helper()
 	edit(filepath.Join(e.upstream, "skills/review"))
-	if err := os.MkdirAll(e.patches(), 0o755); err != nil {
+	if err := os.MkdirAll(filepath.Dir(e.patchFile()), 0o755); err != nil {
 		e.t.Fatal(err)
 	}
 	// Force, so that a patch can add files that Git ignores.
 	e.git("add", "--all", "--force")
-	e.git("diff", "--cached", "--binary", "--relative=skills/review", "--output="+filepath.Join(e.patches(), file))
+	e.git("diff", "--cached", "--binary", "--relative=skills/review", "--output="+e.patchFile())
 	e.git("reset", "-q", "--hard")
 }
 
-func TestPatchesApplyInOrder(t *testing.T) {
+func TestPatch(t *testing.T) {
 	e := newEnv(t)
 	e.write(filepath.Join(e.upstream, "skills/review/old.md"), "old\n")
 	first := e.release("one\ntwo\nthree", "v1.0.1")
 	e.ok("y\n", "sync")
 
 	// Change, add (executable, binary, and ignored by Git) and delete files.
-	e.patch("0001-louder.patch", func(dir string) {
+	e.patch(func(dir string) {
 		e.write(filepath.Join(dir, "SKILL.md"), "---\nname: review\n---\none\nTWO \nthree\n")
 		e.write(filepath.Join(dir, "scripts/run.sh"), "#!/bin/sh\n")
 		if err := os.Chmod(filepath.Join(dir, "scripts/run.sh"), 0o755); err != nil {
@@ -907,8 +906,8 @@ func TestPatchesApplyInOrder(t *testing.T) {
 		}
 	})
 	e.release("new upstream", "v2.0.0")
-	contains(t, e.ok("", "status"), "patches changed")
-	e.fails("patches of review changed", "", "diff", "review")
+	contains(t, e.ok("", "status"), "patch changed")
+	e.fails("patch of review changed", "", "diff", "review")
 
 	contains(t, e.ok("y\n", "sync"), "+TWO")
 	installed := filepath.Dir(e.skill())
@@ -925,14 +924,16 @@ func TestPatchesApplyInOrder(t *testing.T) {
 	}
 	contains(t, e.ok("", "status"), "ok")
 	contains(t, e.read(e.lock()), first) // A patch does not move the commit.
-	contains(t, e.read(e.lock()), "0001-louder.patch")
+	contains(t, e.read(e.lock()), `"patch": "sha256:`)
 
-	// The second patch only applies on top of the first.
-	e.write(filepath.Join(e.patches(), "0002-more.patch"), "--- a/SKILL.md\n+++ b/SKILL.md\n@@ -4,3 +4,3 @@\n one\n-TWO \n+THREE\n three\n")
+	// A changed patch applies to upstream, not to the installed skill.
+	e.write(e.patchFile(), "--- a/SKILL.md\n+++ b/SKILL.md\n@@ -4,3 +4,3 @@\n one\n-two\n+THREE\n three\n")
+	contains(t, e.ok("", "status"), "patch changed")
 	e.ok("y\n", "sync")
-	contains(t, e.read(e.skill()), "THREE")
+	contains(t, e.read(e.skill()), "one\nTHREE\nthree\n")
+	contains(t, e.read(filepath.Join(installed, "old.md")), "old")
 
-	// Without patches, sync goes back to upstream at the same commit.
+	// Without a patch, sync goes back to upstream at the same commit.
 	if err := os.RemoveAll(filepath.Join(e.catalog, "patches")); err != nil {
 		t.Fatal(err)
 	}
@@ -946,8 +947,8 @@ func TestPatchThatDoesNotApply(t *testing.T) {
 	e := newEnv(t)
 	e.ok("y\n", "sync")
 	lock := e.read(e.lock())
-	e.write(filepath.Join(e.patches(), "0001-bad.patch"), "--- a/SKILL.md\n+++ b/SKILL.md\n@@ -4 +4 @@\n-other\n+mine\n")
-	e.fails("patch 0001-bad.patch does not apply", "", "sync", "--force")
+	e.write(e.patchFile(), "--- a/SKILL.md\n+++ b/SKILL.md\n@@ -4 +4 @@\n-other\n+mine\n")
+	e.fails("review: acme/skills at "+e.git("rev-parse", "HEAD")+": the patch does not apply", "", "sync", "--force")
 	contains(t, e.read(e.skill()), "one")
 	if e.read(e.lock()) != lock {
 		t.Fatal("the lock changed")
@@ -957,8 +958,9 @@ func TestPatchThatDoesNotApply(t *testing.T) {
 func TestPatchDirectoryIsStrict(t *testing.T) {
 	e := newEnv(t)
 	for file, want := range map[string]string{
-		"patches/review/fix.patch":   "must be named like",
-		"patches/other/0001-x.patch": "no skill named",
+		"patches/review/0001-x.patch": "patches/review: want one patch file per skill",
+		"patches/review.diff":         "patches/review.diff: want one patch file per skill",
+		"patches/other.patch":         `no skill named "other"`,
 	} {
 		e.write(filepath.Join(e.catalog, file), "x")
 		e.fails(want, "", "status")
@@ -966,9 +968,28 @@ func TestPatchDirectoryIsStrict(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	e.write(filepath.Join(e.patches(), "0001-a.patch"), "x")
-	e.write(filepath.Join(e.patches(), "0001-b.patch"), "x")
-	e.fails("same number", "", "status")
+}
+
+// Lockfiles used to list several patches for each skill.
+func TestLockWithPatchList(t *testing.T) {
+	e := newEnv(t)
+	first := e.release("two", "")
+	e.ok("y\n", "sync")
+	e.release("three", "")
+	lock := e.read(e.lock())
+	old := strings.Replace(lock, `"digest"`, `"patches": [{"name": "0001-x.patch", "sha256": "00"}], "digest"`, 1)
+	e.write(e.lock(), old)
+	e.fails(e.lock()+": the file format changed; see https://github.com/victorlacorte/skilt#readme", "", "sync", "--force")
+	if e.read(e.lock()) != old {
+		t.Fatal("the lock changed")
+	}
+
+	// Without the list, as the README says, sync keeps the commit.
+	e.write(e.lock(), lock)
+	e.write(e.patchFile(), "--- a/SKILL.md\n+++ b/SKILL.md\n@@ -4 +4 @@\n-two\n+mine\n")
+	e.ok("y\n", "sync")
+	contains(t, e.read(e.skill()), "mine")
+	contains(t, e.read(e.lock()), first)
 }
 
 func TestRename(t *testing.T) {
@@ -1170,17 +1191,14 @@ review: SKILL.md:5: "plan" is not in the catalog; that name is a skill from acme
 ` + notes)
 
 	// A patch fixes the references before the next sync, and moves the lines.
-	e.patch("0001-references.patch", func(dir string) {
+	e.patch(func(dir string) {
 		e.write(filepath.Join(dir, "SKILL.md"), "---\nname: review\n---\nAsk questions.\nUse grill.\nSee docs, then plan the work.\n")
 	})
 	doctor(`review: SKILL.md:6: "plan" is not in the catalog; that name is a skill from acme/other
 ` + notes)
 
 	e.setCatalog(acme("", review))
-	if err := os.RemoveAll(e.patches()); err != nil {
-		t.Fatal(err)
-	}
-	e.patch("0001-none.patch", func(dir string) {
+	e.patch(func(dir string) {
 		e.write(filepath.Join(dir, "SKILL.md"), "---\nname: review\n---\nAsk questions.\n")
 		e.write(filepath.Join(dir, "notes.md"), "Nothing.\n")
 	})

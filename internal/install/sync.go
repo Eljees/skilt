@@ -357,7 +357,7 @@ func List(c *catalog.Catalog, d *Destination) ([]Status, error) {
 		if !locked {
 			s.Note = "not locked"
 			if pinned, ok := c.Pinned(name); ok {
-				s.Commit, s.Note = pinned.Commit, "patches changed"
+				s.Commit, s.Note = pinned.Commit, "patch changed"
 			}
 		}
 		list = append(list, s)

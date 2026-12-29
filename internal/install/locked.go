@@ -62,13 +62,13 @@ func relock(ctx context.Context, client *source.Client, c *catalog.Catalog, name
 		if err != nil {
 			return nil, nil, nil, fmt.Errorf("%s: %w", name, err)
 		}
-		lock[s.Repository].Skills[name] = catalog.LockedSkill{Path: s.Path, Patches: c.LockPatches(name), Digest: render.Digest(files)}
+		lock[s.Repository].Skills[name] = catalog.LockedSkill{Path: s.Path, Patch: c.LockPatch(name), Digest: render.Digest(files)}
 		rendered[name] = files
 	}
 	return lock, synced, rendered, nil
 }
 
-// renderAt renders a skill from upstream at commit, with the catalog's patches.
+// renderAt renders a skill from upstream at commit, with the catalog's patch.
 func renderAt(ctx context.Context, client *source.Client, c *catalog.Catalog, name, commit string) ([]render.File, error) {
 	s := c.Skills[name]
 	upstream, err := client.Read(ctx, s.Repository, commit, s.Path)

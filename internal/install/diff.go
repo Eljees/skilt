@@ -72,7 +72,7 @@ func diffable(c *catalog.Catalog, name string) (catalog.Locked, error) {
 	}
 	entry, ok := c.Current(name)
 	if !ok {
-		return catalog.Locked{}, fmt.Errorf("the patches of %s changed; use skilt sync --dry-run %s", name, name)
+		return catalog.Locked{}, fmt.Errorf("the patch of %s changed; use skilt sync --dry-run %s", name, name)
 	}
 	return entry, nil
 }
