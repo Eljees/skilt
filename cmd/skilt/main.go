@@ -42,7 +42,7 @@ func main() {
 	defer stop()
 	info, err := os.Stdin.Stat()
 	interactive := err == nil && info.Mode()&os.ModeCharDevice != 0
-	err = run(ctx, os.Args[1:], os.Stdin, interactive, os.Stdout)
+	err = run(ctx, os.Args[1:], os.Stdin, interactive, os.Stdout, os.Stderr)
 	switch {
 	case errors.Is(err, errUsage):
 		fmt.Fprintf(os.Stderr, "skilt: %v\n\n", err)
@@ -62,7 +62,7 @@ func usage(w io.Writer) {
 	fmt.Fprint(w, "\nRun 'skilt COMMAND -h' for the flags of a command.\n")
 }
 
-func run(ctx context.Context, args []string, in io.Reader, interactive bool, out io.Writer) error {
+func run(ctx context.Context, args []string, in io.Reader, interactive bool, out, errOut io.Writer) error {
 	if len(args) == 0 {
 		return fmt.Errorf("%w: missing command", errUsage)
 	}
@@ -80,7 +80,7 @@ func run(ctx context.Context, args []string, in io.Reader, interactive bool, out
 	// Otherwise the flag package prints its own errors and usage. main reports
 	// errors, and help that was asked for is printed below, to out.
 	flags.SetOutput(io.Discard)
-	err := c.run(ctx, flags, args[1:], prompt(ctx, in, interactive, out), out)
+	err := c.run(ctx, flags, args[1:], prompt(ctx, in, interactive, errOut), out)
 	if errors.Is(err, flag.ErrHelp) {
 		fmt.Fprintf(out, "Usage: skilt %s [flags]%s\n\n%s.\n\nFlags:\n", c.name, c.args, c.summary)
 		flags.SetOutput(out)

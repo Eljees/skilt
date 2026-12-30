@@ -4,7 +4,9 @@
 
 `skilt sync` makes the installed skills match the [catalog](catalog.md). It shows its whole plan first: the commits it locks, the skills it installs, updates and removes, the diffs of updates, and the links it changes. It says which updates and removals lose local edits, and which directories it would replace that it did not install.
 
-Then it asks once. Unless you answer yes, it writes nothing. There is no question when neither the lockfile nor an installed skill would change, for example when only a link is missing.
+The plan and results go to standard output. The confirmation question goes to standard error, so you can redirect the plan with `skilt sync > plan.txt` and still see the question in your terminal.
+
+It asks once. Unless you answer yes, it writes nothing. There is no question when neither the lockfile nor an installed skill would change, for example when only a link is missing.
 
 - `--dry-run` shows the plan and stops.
 - `--force` skips the question. Scripts need it: without a terminal, a `sync` that would ask fails without writing.

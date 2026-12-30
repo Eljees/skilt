@@ -155,7 +155,7 @@ func (e *env) linked(name, target string) {
 
 func (e *env) run(stdin string, args ...string) (string, error) {
 	var out bytes.Buffer
-	err := run(context.Background(), args, strings.NewReader(stdin), stdin != "", &out)
+	err := run(context.Background(), args, strings.NewReader(stdin), stdin != "", &out, &out)
 	return out.String(), err
 }
 
@@ -444,7 +444,7 @@ func TestSyncDetectsEditsMadeDuringPrompt(t *testing.T) {
 		e.write(e.skill(), "edited\n")
 		return copy(p, "y\n"), nil
 	})
-	err := run(context.Background(), []string{"sync"}, in, true, &out)
+	err := run(context.Background(), []string{"sync"}, in, true, &out, &out)
 	if err == nil || !strings.Contains(err.Error(), "nothing was changed: review: changed while skilt was running") {
 		t.Fatalf("got %v", err)
 	}
@@ -551,6 +551,26 @@ func asksOnce(t *testing.T, out string) {
 	t.Helper()
 	if strings.Count(out, "[y/N]") != 1 {
 		t.Fatalf("want one question, got %q", out)
+	}
+}
+
+func TestSyncPromptsOnStderr(t *testing.T) {
+	e := newEnv(t)
+	before := e.snapshot()
+	var stdout, stderr bytes.Buffer
+	if err := run(context.Background(), []string{"sync"}, strings.NewReader("n\n"), true, &stdout, &stderr); err != nil {
+		t.Fatal(err)
+	}
+	if got := stderr.String(); got != "Apply these changes? [y/N] " {
+		t.Errorf("stderr = %q", got)
+	}
+	contains(t, stdout.String(), "install review\n")
+	contains(t, stdout.String(), "Nothing was changed.")
+	if strings.Contains(stdout.String(), "Apply these changes?") {
+		t.Errorf("question in redirected plan: %q", stdout.String())
+	}
+	if e.snapshot() != before {
+		t.Fatal("declining wrote something")
 	}
 }
 
